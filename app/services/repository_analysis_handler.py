@@ -60,6 +60,7 @@ async def analyze_repository_with_retries(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> tuple[RepositoryAnalysisResult, int]:
     attempt_count = 0
+    previous_rate_limit_wait: float | None = None
 
     for _ in range(3):
         attempt_count += 1
@@ -82,9 +83,16 @@ async def analyze_repository_with_retries(
                 raise RepositoryAnalysisFailedError(attempt_count) from error
 
             if isinstance(error, GitHubRateLimitError):
-                await sleep(error.retry_after_seconds)
+                if previous_rate_limit_wait is None:
+                    delay = error.retry_after_seconds
+                else:
+                    delay = max(error.retry_after_seconds, previous_rate_limit_wait * 2)
+
+                previous_rate_limit_wait = delay
+                await sleep(delay)
             else:
                 await sleep(attempt_count)
+
     raise RuntimeError("Retry loop ended without a result or failure")
 
 

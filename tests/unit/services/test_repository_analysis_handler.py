@@ -1265,9 +1265,9 @@ def test_analyze_repository_with_retries_exhausts_rate_limit_attempts():
     )
 
     errors = [
-        GitHubRateLimitError(retry_after_seconds=10.0),
-        GitHubRateLimitError(retry_after_seconds=20.0),
-        GitHubRateLimitError(retry_after_seconds=30.0),
+        GitHubRateLimitError(retry_after_seconds=45.0),
+        GitHubRateLimitError(retry_after_seconds=45.0),
+        GitHubRateLimitError(retry_after_seconds=45.0),
     ]
 
     class FakeProvider:
@@ -1293,7 +1293,7 @@ def test_analyze_repository_with_retries_exhausts_rate_limit_attempts():
             )
 
         assert provider.calls == [("fastapi", "fastapi")] * 3
-        assert sleep_mock.await_args_list == [call(10.0), call(20.0)]
+        assert sleep_mock.await_args_list == [call(45.0), call(90.0)]
         assert exc_info.value.attempt_count == 3
         assert exc_info.value.__cause__ is errors[2]
 
@@ -1345,3 +1345,89 @@ def test_analyze_repository_with_retries_accepts_zero_rate_limit_delay():
 
     assert provider.calls == [("fastapi", "fastapi")] * 2
     sleep_mock.assert_awaited_once_with(0.0)
+
+
+def test_analyze_repository_with_retries_respects_larger_rate_limit_delay():
+    item = RepositoryAnalysisItemInput(
+        item_id=uuid4(),
+        owner="fastapi",
+        repository="fastapi",
+    )
+
+    errors = [
+        GitHubRateLimitError(retry_after_seconds=20.0),
+        GitHubRateLimitError(retry_after_seconds=90.0),
+        GitHubRateLimitError(retry_after_seconds=90.0),
+    ]
+
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def get_repository(
+            self, owner: str, repository: str
+        ) -> RepositoryAnalysisResult:
+            self.calls.append((owner, repository))
+            raise errors[len(self.calls) - 1]
+
+    provider = FakeProvider()
+    sleep_mock = AsyncMock()
+
+    async def run_test():
+        with pytest.raises(RepositoryAnalysisFailedError) as exc_info:
+            await analyze_repository_with_retries(
+                provider=provider,
+                repository=item,
+                semaphore=asyncio.Semaphore(1),
+                sleep=sleep_mock,
+            )
+
+        assert provider.calls == [("fastapi", "fastapi")] * 3
+        assert sleep_mock.await_args_list == [call(20.0), call(90.0)]
+        assert exc_info.value.attempt_count == 3
+        assert exc_info.value.__cause__ is errors[2]
+
+    asyncio.run(run_test())
+
+
+def test_rate_limit_wait_increases_when_delay_decreases():
+    item = RepositoryAnalysisItemInput(
+        item_id=uuid4(),
+        owner="fastapi",
+        repository="fastapi",
+    )
+
+    errors = [
+        GitHubRateLimitError(retry_after_seconds=45.0),
+        GitHubRateLimitError(retry_after_seconds=10.0),
+        GitHubRateLimitError(retry_after_seconds=5.0),
+    ]
+
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def get_repository(
+            self, owner: str, repository: str
+        ) -> RepositoryAnalysisResult:
+            self.calls.append((owner, repository))
+            raise errors[len(self.calls) - 1]
+
+    provider = FakeProvider()
+    sleep_mock = AsyncMock()
+
+    async def run_test():
+        with pytest.raises(RepositoryAnalysisFailedError) as exc_info:
+            await analyze_repository_with_retries(
+                provider=provider,
+                repository=item,
+                semaphore=asyncio.Semaphore(1),
+                sleep=sleep_mock,
+            )
+
+        assert provider.calls == [("fastapi", "fastapi")] * 3
+        assert sleep_mock.await_args_list == [call(45.0), call(90.0)]
+        assert exc_info.value.attempt_count == 3
+        assert exc_info.value.__cause__ is errors[2]
+
+    asyncio.run(run_test())

@@ -537,7 +537,7 @@ def test_process_job_handles_rate_limit_outcomes(test_session_factory):
                 assert request_counts["/repos/owner/reset"] == 2
                 assert request_counts["/repos/owner/exhausted"] == 3
 
-                assert sorted(sleep_durations) == [30.0, 45.0, 45.0, 120.0]
+                assert sorted(sleep_durations) == [30.0, 45.0, 90.0, 120.0]
 
         with test_session_factory() as db:
             stmt = select(Job).where(Job.id == job_id)
