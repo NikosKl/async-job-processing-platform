@@ -8,16 +8,21 @@ from sqlalchemy.orm import Session
 
 from app.domain.enums import JobAttemptStatus, JobStatus, RepositoryStatus
 from app.domain.repository_analysis import (
+    RepositoryAnalysisFailure,
     RepositoryAnalysisItemInput,
     RepositoryAnalysisResult,
+    RepositoryAnalysisSuccess,
     classify_repository_activity,
 )
 from app.models import Job, JobAttempt, RepositoryAnalysisItem
 from app.repositories.job import increment_job_progress
-from app.repositories.repository_analysis_item import persist_successful_item_result
+from app.repositories.repository_analysis_item import (
+    persist_failed_item_result,
+    persist_successful_item_result,
+)
 from app.services.repository_analysis_handler import (
     RepositoryProvider,
-    analyze_repositories,
+    analyze_repositories_with_retries,
 )
 
 
@@ -41,6 +46,7 @@ def save_item_result_and_update_progress(
     execution_token: uuid.UUID,
     analysis_result: RepositoryAnalysisResult,
     completed_at: datetime,
+    attempt_count: int = 1,
 ) -> bool:
 
     if completed_at.tzinfo is None or completed_at.utcoffset() is None:
@@ -65,6 +71,42 @@ def save_item_result_and_update_progress(
             archived=analysis_result.archived,
             last_push_at=analysis_result.last_push_at,
             activity_classification=activity_classification,
+            attempt_count=attempt_count,
+        )
+
+        if not result:
+            db.rollback()
+            return False
+
+        increment_job_progress(db=db, job_id=job_id)
+        db.commit()
+        return True
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+
+def save_item_failure_and_update_progress(
+    db: Session,
+    job_id: uuid.UUID,
+    item_id: uuid.UUID,
+    execution_token: uuid.UUID,
+    failure: RepositoryAnalysisFailure,
+    completed_at: datetime,
+) -> bool:
+    if completed_at.tzinfo is None or completed_at.utcoffset() is None:
+        raise ValueError("completed_at must be timezone-aware")
+
+    try:
+        result = persist_failed_item_result(
+            db=db,
+            job_id=job_id,
+            item_id=item_id,
+            execution_token=execution_token,
+            error_type=failure.error_type,
+            error_message=failure.error_message,
+            attempt_count=failure.attempt_count,
+            completed_at=completed_at,
         )
 
         if not result:
@@ -249,19 +291,30 @@ async def execute_claimed_job_async(
         analysis_inputs.append(analysis_item)
 
     async with aclosing(
-        analyze_repositories(github_client, analysis_inputs)
+        analyze_repositories_with_retries(github_client, analysis_inputs)
     ) as results:
-        async for item_id, result in results:
+        async for item_id, outcome in results:
             completed_at = datetime.now(UTC)
 
-            saved_item = save_item_result_and_update_progress(
-                db=db,
-                job_id=job_id,
-                item_id=item_id,
-                execution_token=execution_token,
-                analysis_result=result,
-                completed_at=completed_at,
-            )
+            if isinstance(outcome, RepositoryAnalysisSuccess):
+                saved_item = save_item_result_and_update_progress(
+                    db=db,
+                    job_id=job_id,
+                    item_id=item_id,
+                    execution_token=execution_token,
+                    analysis_result=outcome.result,
+                    completed_at=completed_at,
+                    attempt_count=outcome.attempt_count,
+                )
+            elif isinstance(outcome, RepositoryAnalysisFailure):
+                saved_item = save_item_failure_and_update_progress(
+                    db=db,
+                    job_id=job_id,
+                    item_id=item_id,
+                    execution_token=execution_token,
+                    failure=outcome,
+                    completed_at=completed_at,
+                )
 
             if not saved_item:
                 return False

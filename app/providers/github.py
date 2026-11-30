@@ -1,4 +1,5 @@
 import json
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -8,6 +9,7 @@ import httpx
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from app.domain.exceptions import (
+    GitHubRateLimitError,
     GitHubUnavailableError,
     InvalidRepositoryResponseError,
     RepositoryUnavailableError,
@@ -72,10 +74,40 @@ class GitHubClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 403:
+                headers = exc.response.headers
+                if (
+                    "Retry-After" in headers
+                    or headers.get("X-RateLimit-Remaining") == "0"
+                ):
+                    delay = _get_rate_limit_delay(exc.response, datetime.now(UTC))
+                    raise GitHubRateLimitError(delay) from exc
+                try:
+                    data = exc.response.json()
+                except ValueError:
+                    data = None
+                if isinstance(data, dict):
+                    message = data.get("message")
+                    if (
+                        isinstance(message, str)
+                        and "secondary rate limit" in message.lower()
+                    ):
+                        delay = _get_rate_limit_delay(exc.response, datetime.now(UTC))
+                        raise GitHubRateLimitError(delay) from exc
+
             if exc.response.status_code == 404:
-                raise RepositoryUnavailableError() from exc
+                raise RepositoryUnavailableError(
+                    "Repository not found or inaccessible"
+                ) from exc
+
+            if exc.response.status_code == 429:
+                delay = _get_rate_limit_delay(exc.response, datetime.now(UTC))
+                raise GitHubRateLimitError(delay) from exc
+
             if exc.response.is_server_error:
-                raise GitHubUnavailableError() from exc
+                raise GitHubUnavailableError(
+                    "GitHub is temporarily unavailable"
+                ) from exc
             raise
 
         try:
@@ -122,3 +154,57 @@ async def github_client_context(
 
     async with httpx.AsyncClient(transport=transport) as client:
         yield GitHubClient(client, token)
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    if value is None:
+        return None
+
+    try:
+        delay = float(value)
+    except ValueError:
+        return None
+
+    if not math.isfinite(delay):
+        return None
+    if delay < 0:
+        return None
+    return delay
+
+
+def _parse_rate_limit_reset(
+    value: str | None, reference_time: datetime
+) -> float | None:
+
+    if reference_time.tzinfo is None or reference_time.utcoffset() is None:
+        raise ValueError("reference_time must be timezone-aware")
+
+    reset_timestamp = _parse_retry_after(value)
+
+    if reset_timestamp is None:
+        return None
+
+    remaining_seconds = reset_timestamp - reference_time.timestamp()
+
+    return max(0.0, remaining_seconds)
+
+
+def _get_rate_limit_delay(
+    response: httpx.Response,
+    reference_time: datetime,
+) -> float:
+    retry_after_header = response.headers.get("Retry-After")
+    retry_after_delay = _parse_retry_after(retry_after_header)
+
+    if retry_after_delay is not None:
+        return retry_after_delay
+
+    remaining_header = response.headers.get("X-RateLimit-Remaining")
+    if remaining_header == "0":
+        reset_header = response.headers.get("X-RateLimit-Reset")
+        reset_delay = _parse_rate_limit_reset(reset_header, reference_time)
+
+        if reset_delay is not None:
+            return reset_delay
+
+    return 60.0

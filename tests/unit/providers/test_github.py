@@ -1,16 +1,23 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
+from unittest.mock import patch
 
 import httpx
 import pytest
 
 from app.domain.exceptions import (
+    GitHubRateLimitError,
     GitHubUnavailableError,
     InvalidRepositoryResponseError,
     RepositoryUnavailableError,
 )
 from app.domain.repository_analysis import RepositoryAnalysisResult
-from app.providers.github import GitHubClient, github_client_context
+from app.providers.github import (
+    GitHubClient,
+    _parse_rate_limit_reset,
+    _parse_retry_after,
+    github_client_context,
+)
 
 # HANDLERS
 
@@ -980,5 +987,349 @@ def test_github_client_rejects_invalid_pushed_at(pushed_at):
 
             with pytest.raises(InvalidRepositoryResponseError):
                 await github_client.get_repository("fastapi", "fastapi")
+
+    asyncio.run(run_test())
+
+
+@pytest.mark.parametrize(
+    "header_value, expected",
+    [
+        pytest.param("60", 60.0, id="positive"),
+        pytest.param("0", 0.0, id="zero"),
+        pytest.param(" 30 ", 30.0, id="whitespace"),
+        pytest.param(None, None, id="missing"),
+        pytest.param("", None, id="empty"),
+        pytest.param("invalid", None, id="nonnumeric"),
+        pytest.param("-5", None, id="negative"),
+        pytest.param("nan", None, id="nan"),
+        pytest.param("inf", None, id="positive-infinity"),
+        pytest.param("-inf", None, id="negative-infinity"),
+    ],
+)
+def test_parse_retry_after(
+    header_value: str | None,
+    expected: float | None,
+):
+    result = _parse_retry_after(header_value)
+
+    assert result == expected
+
+
+def test_parse_rate_limit_reset_returns_remaining_seconds():
+    reference_time = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
+
+    reset_timestamp = reference_time.timestamp() + 60
+    header_value = str(reset_timestamp)
+
+    result = _parse_rate_limit_reset(header_value, reference_time)
+
+    assert result == 60.0
+
+
+@pytest.mark.parametrize(
+    "offset_seconds",
+    [
+        pytest.param(0, id="equal"),
+        pytest.param(-60, id="past"),
+    ],
+)
+def test_parse_rate_limit_reset_returns_zero_for_expired_timestamp(
+    offset_seconds: int,
+):
+    reference_time = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
+
+    header_value = str(reference_time.timestamp() + offset_seconds)
+
+    result = _parse_rate_limit_reset(header_value, reference_time)
+
+    assert result == 0.0
+
+
+def test_parse_rate_limit_reset_accepts_whitespace():
+    reference_time = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
+
+    reset_timestamp = reference_time.timestamp() + 60
+
+    header_value = f"   {reset_timestamp}   "
+
+    result = _parse_rate_limit_reset(header_value, reference_time)
+
+    assert result == 60.0
+
+
+def test_parse_rate_limit_reset_rejects_naive_reference_time():
+    reference_time = datetime(2026, 11, 24, 12, 0)
+
+    header_value = str(reference_time.timestamp())
+    with pytest.raises(ValueError, match="reference_time must be timezone-aware"):
+        _parse_rate_limit_reset(header_value, reference_time)
+
+
+def test_parse_rate_limit_reset_handles_different_utc_offsets():
+    reference_time_utc = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
+
+    reference_time_offset = datetime(
+        2026, 11, 24, 14, 0, tzinfo=timezone(timedelta(hours=2))
+    )
+
+    header_value = str(reference_time_utc.timestamp() + 60)
+
+    result = _parse_rate_limit_reset(header_value, reference_time_utc)
+    result_offset = _parse_rate_limit_reset(header_value, reference_time_offset)
+
+    assert result == 60.0
+    assert result_offset == 60.0
+
+
+@pytest.mark.parametrize(
+    "header_value",
+    [
+        pytest.param("-1", id="negative"),
+        pytest.param("inf", id="positive-infinity"),
+        pytest.param("-inf", id="negative-infinity"),
+        pytest.param("nan", id="nan"),
+        pytest.param("", id="empty"),
+        pytest.param("invalid", id="nonnumeric"),
+        pytest.param(None, id="missing"),
+    ],
+)
+def test_parse_rate_limit_rejects_invalid_header(header_value: str | None):
+    reference_time_utc = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
+
+    result = _parse_rate_limit_reset(header_value, reference_time_utc)
+
+    assert result is None
+
+
+def test_github_client_raises_rate_limit_error_on_429():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=429, headers={"Retry-After": "30"}, request=request
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            with pytest.raises(GitHubRateLimitError) as exc_info:
+                await github_client.get_repository("fastapi", "fastapi")
+
+            assert exc_info.value.retry_after_seconds == 30.0
+            assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    asyncio.run(run_test())
+
+
+def test_github_client_raises_rate_limit_error_on_403_with_retry_after():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=403, headers={"Retry-After": "30"}, request=request
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            with pytest.raises(GitHubRateLimitError) as exc_info:
+                await github_client.get_repository("fastapi", "fastapi")
+
+            assert exc_info.value.retry_after_seconds == 30.0
+            assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    asyncio.run(run_test())
+
+
+@pytest.mark.parametrize(
+    "status_code",
+    [
+        pytest.param(403, id="403"),
+        pytest.param(429, id="429"),
+    ],
+)
+def test_github_client_raises_rate_limit_error_with_reset(status_code):
+    reference_time = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
+    reset_timestamp = str(reference_time.timestamp() + 120)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+
+        return httpx.Response(
+            status_code=status_code,
+            headers={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": reset_timestamp,
+            },
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            with patch("app.providers.github.datetime") as clock_mock:
+                clock_mock.now.return_value = reference_time
+
+                with pytest.raises(GitHubRateLimitError) as exc_info:
+                    await github_client.get_repository("fastapi", "fastapi")
+
+            assert exc_info.value.retry_after_seconds == 120.0
+
+            original_error = exc_info.value.__cause__
+            assert isinstance(original_error, httpx.HTTPStatusError)
+            assert original_error.response.status_code == status_code
+
+    asyncio.run(run_test())
+
+
+def test_github_client_rate_limit_prefers_retry_after():
+    reference_time = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
+    reset_timestamp = str(reference_time.timestamp() + 60)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+
+        return httpx.Response(
+            status_code=403,
+            headers={
+                "retry-after": "30",
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": reset_timestamp,
+            },
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            with patch("app.providers.github.datetime") as clock_mock:
+                clock_mock.now.return_value = reference_time
+
+                with pytest.raises(GitHubRateLimitError) as exc_info:
+                    await github_client.get_repository("fastapi", "fastapi")
+
+            assert exc_info.value.retry_after_seconds == 30.0
+            assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    asyncio.run(run_test())
+
+
+def test_github_client_rate_limit_accepts_zero_retry_after():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=429, headers={"Retry-After": "0"}, request=request
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            with pytest.raises(GitHubRateLimitError) as exc_info:
+                await github_client.get_repository("fastapi", "fastapi")
+
+            assert exc_info.value.retry_after_seconds == 0.0
+            assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    asyncio.run(run_test())
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"Retry-After": "invalid"}, id="invalid"),
+    ],
+)
+def test_github_client_rate_limit_uses_fallback_delay(headers):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code=429, headers=headers, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            with pytest.raises(GitHubRateLimitError) as exc_info:
+                await github_client.get_repository("fastapi", "fastapi")
+
+            assert exc_info.value.retry_after_seconds == 60.0
+            assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    asyncio.run(run_test())
+
+
+def test_github_client_recognizes_secondary_rate_limit():
+    def handler(request: httpx.Request) -> httpx.Response:
+        json = {"message": "You have exceeded a secondary rate limit"}
+
+        return httpx.Response(status_code=403, json=json, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            with pytest.raises(GitHubRateLimitError) as exc_info:
+                await github_client.get_repository("fastapi", "fastapi")
+
+            assert exc_info.value.retry_after_seconds == 60.0
+            assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    asyncio.run(run_test())
+
+
+def test_github_client_preserves_ordinary_403_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        json = {"message": "Resource not accessible by integration"}
+
+        return httpx.Response(status_code=403, json=json, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await github_client.get_repository("fastapi", "fastapi")
+
+            assert exc_info.value.response.status_code == 403
+
+    asyncio.run(run_test())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param("not valid json", id="malformed"),
+        pytest.param('["forbidden"]', id="json-list"),
+        pytest.param('{"message": 123}', id="invalid-message"),
+    ],
+)
+def test_github_client_preserves_403_with_unexpected_json(body):
+    def handler(request: httpx.Request) -> httpx.Response:
+
+        return httpx.Response(status_code=403, content=body, request=request)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run_test():
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await github_client.get_repository("fastapi", "fastapi")
+
+            assert exc_info.value.response.status_code == 403
 
     asyncio.run(run_test())
