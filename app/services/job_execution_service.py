@@ -329,3 +329,77 @@ async def execute_claimed_job_async(
     )
 
     return completed_job
+
+
+def fail_claimed_job(
+    db: Session,
+    job_id: uuid.UUID,
+    execution_token: uuid.UUID,
+    error_type: str,
+    error_message: str,
+    retryable: bool,
+    failed_at: datetime,
+) -> bool:
+
+    if failed_at.tzinfo is None or failed_at.utcoffset() is None:
+        raise ValueError("failed_at must be timezone-aware")
+
+    try:
+        stmt = (
+            select(Job)
+            .where(Job.id == job_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        job = db.scalars(stmt).one_or_none()
+
+        if job is None:
+            db.rollback()
+            return False
+        if job.status != JobStatus.RUNNING:
+            db.rollback()
+            return False
+        if job.execution_token != execution_token:
+            db.rollback()
+            return False
+
+        stmt = (
+            select(JobAttempt)
+            .where(
+                JobAttempt.job_id == job_id,
+                JobAttempt.attempt_number == job.attempt_count,
+            )
+            .execution_options(populate_existing=True)
+        )
+
+        attempt = db.scalars(stmt).one_or_none()
+
+        if attempt is None:
+            raise RuntimeError("JobAttempt not found")
+
+        if attempt.status != JobAttemptStatus.RUNNING:
+            raise RuntimeError("JobAttempt is not running")
+
+        if attempt.execution_token != execution_token:
+            raise RuntimeError("JobAttempt execution token mismatch")
+
+        attempt.status = JobAttemptStatus.FAILED
+        attempt.finished_at = failed_at
+        attempt.error_type = error_type[:255]
+        attempt.error_message = error_message[:255]
+        attempt.retryable = retryable
+
+        job.status = JobStatus.FAILED
+        job.finished_at = failed_at
+        job.last_error_type = error_type[:255]
+        job.last_error_message = error_message[:255]
+        job.execution_token = None
+        job.lease_expires_at = None
+        job.next_attempt_at = None
+
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
