@@ -5,8 +5,9 @@ from functools import partial
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import Session
 
 from app.domain.enums import (
@@ -26,6 +27,7 @@ from app.services.job_execution_service import (
     execute_claimed_job,
     execute_claimed_job_async,
     fail_claimed_job,
+    handle_claimed_job_error,
     save_item_failure_and_update_progress,
     save_item_result_and_update_progress,
     schedule_claimed_job_retry,
@@ -3326,3 +3328,440 @@ def test_schedule_claimed_job_retry_truncates_error_details(
     assert len(job.last_error_message) == 255
     assert len(attempt.error_type) == 255
     assert len(attempt.error_message) == 255
+
+
+def test_handle_claimed_job_error_schedules_retryable_error(
+    db_session, claimed_job_factory
+):
+    claim_time = datetime(2026, 10, 2, 12, 0, tzinfo=UTC)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="test-key-123",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+
+    assert execution_token is not None
+
+    db_session.commit()
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_messages = db_session.scalars(stmt).all()
+
+    assert len(original_messages) == 1
+
+    original_message_ids = {message.id for message in original_messages}
+
+    failed_at = datetime(2026, 10, 2, 12, 3, tzinfo=UTC)
+    error = SQLAlchemyTimeoutError("Connection pool timeout")
+
+    result = handle_claimed_job_error(
+        db=db_session,
+        job_id=job_id,
+        execution_token=execution_token,
+        error=error,
+        failed_at=failed_at,
+    )
+
+    assert result is True
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.RETRYING
+    assert job.next_attempt_at == failed_at + timedelta(seconds=30)
+    assert job.last_error_type == "TimeoutError"
+    assert job.last_error_message == "Connection pool timeout"
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.finished_at is None
+    assert job.attempt_count == 1
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+
+    assert attempt.attempt_number == 1
+    assert attempt.status == JobAttemptStatus.FAILED
+    assert attempt.finished_at == failed_at
+    assert attempt.error_type == "TimeoutError"
+    assert attempt.error_message == "Connection pool timeout"
+    assert attempt.retryable is True
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == len(original_messages) + 1
+
+    new_messages = [
+        message for message in messages if message.id not in original_message_ids
+    ]
+
+    assert len(new_messages) == 1
+
+    retry_message = new_messages[0]
+
+    assert retry_message.event_type == OutboxEventType.PROCESS_JOB
+    assert retry_message.available_at == job.next_attempt_at
+
+
+def test_handle_claimed_job_error_fails_permanent_error(
+    db_session, claimed_job_factory
+):
+    claim_time = datetime(2026, 10, 2, 12, 0, tzinfo=UTC)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="test-key-123",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+
+    assert execution_token is not None
+
+    db_session.commit()
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_messages = db_session.scalars(stmt).all()
+
+    assert len(original_messages) == 1
+
+    failed_at = datetime(2026, 10, 2, 12, 3, tzinfo=UTC)
+    error = RuntimeError("Unexpected execution failure")
+
+    result = handle_claimed_job_error(
+        db=db_session,
+        job_id=job_id,
+        execution_token=execution_token,
+        error=error,
+        failed_at=failed_at,
+    )
+
+    assert result is True
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.FAILED
+    assert job.finished_at == failed_at
+    assert job.last_error_type == "RuntimeError"
+    assert job.last_error_message == "Unexpected execution failure"
+    assert job.next_attempt_at is None
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.attempt_count == 1
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+
+    assert attempt.attempt_number == 1
+    assert attempt.status == JobAttemptStatus.FAILED
+    assert attempt.finished_at == failed_at
+    assert attempt.error_type == "RuntimeError"
+    assert attempt.error_message == "Unexpected execution failure"
+    assert attempt.retryable is False
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == len(original_messages)
+
+
+def test_handle_claimed_job_error_fails_retryable_error_when_exhausted(
+    db_session, claimed_job_factory
+):
+    claim_time = datetime(2026, 10, 2, 12, 0, tzinfo=UTC)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="test-key-123",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+
+    assert execution_token is not None
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    claimed_job.attempt_count = 3
+    attempt.attempt_number = 3
+
+    db_session.commit()
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_messages = db_session.scalars(stmt).all()
+
+    assert len(original_messages) == 1
+
+    original_message_ids = {message.id for message in original_messages}
+
+    failed_at = datetime(2026, 10, 2, 12, 3, tzinfo=UTC)
+    error = SQLAlchemyTimeoutError("Connection pool timeout")
+
+    result = handle_claimed_job_error(
+        db=db_session,
+        job_id=job_id,
+        execution_token=execution_token,
+        error=error,
+        failed_at=failed_at,
+    )
+
+    assert result is True
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.FAILED
+    assert job.attempt_count == 3
+    assert job.max_attempts == 3
+    assert job.finished_at == failed_at
+    assert job.next_attempt_at is None
+    assert job.last_error_type == "TimeoutError"
+    assert job.last_error_message == "Connection pool timeout"
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+
+    assert attempt.attempt_number == 3
+    assert attempt.status == JobAttemptStatus.FAILED
+    assert attempt.finished_at == failed_at
+    assert attempt.error_type == "TimeoutError"
+    assert attempt.error_message == "Connection pool timeout"
+    assert attempt.retryable is True
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == len(original_messages)
+    assert {message.id for message in messages} == original_message_ids
+
+
+def test_handle_claimed_job_error_rejects_stale_execution_token(
+    db_session, claimed_job_factory
+):
+    claim_time = datetime(2026, 10, 2, 12, 0, tzinfo=UTC)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="test-key-123",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+
+    assert execution_token is not None
+
+    db_session.commit()
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_messages = db_session.scalars(stmt).all()
+
+    assert len(original_messages) == 1
+
+    original_message_ids = {message.id for message in original_messages}
+
+    wrong_execution_token = uuid.uuid4()
+    failed_at = datetime(2026, 10, 2, 12, 3, tzinfo=UTC)
+    error = SQLAlchemyTimeoutError("Connection pool timeout")
+
+    result = handle_claimed_job_error(
+        db=db_session,
+        job_id=job_id,
+        execution_token=wrong_execution_token,
+        error=error,
+        failed_at=failed_at,
+    )
+
+    assert result is False
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == execution_token
+    assert job.attempt_count == 1
+    assert job.next_attempt_at is None
+    assert job.finished_at is None
+    assert job.last_error_type is None
+    assert job.last_error_message is None
+
+    assert attempt.status == JobAttemptStatus.RUNNING
+    assert attempt.execution_token == execution_token
+    assert attempt.finished_at is None
+    assert attempt.error_type is None
+    assert attempt.error_message is None
+    assert attempt.retryable is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == len(original_messages)
+    assert {message.id for message in messages} == original_message_ids
+
+
+def test_handle_claimed_job_error_recovers_from_failed_transaction(
+    db_session, claimed_job_factory
+):
+    claim_time = datetime(2026, 10, 2, 12, 0, tzinfo=UTC)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="test-key-123",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+
+    assert execution_token is not None
+
+    db_session.commit()
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_messages = db_session.scalars(stmt).all()
+
+    assert len(original_messages) == 1
+
+    original_message_ids = {message.id for message in original_messages}
+
+    with pytest.raises(DBAPIError) as exc_info:
+        db_session.execute(text("SELECT 1 / 0"))
+
+    error = exc_info.value
+
+    assert error.connection_invalidated is False
+
+    failed_at = datetime(2026, 10, 2, 12, 3, tzinfo=UTC)
+
+    result = handle_claimed_job_error(
+        db=db_session,
+        job_id=job_id,
+        execution_token=execution_token,
+        error=error,
+        failed_at=failed_at,
+    )
+
+    assert result is True
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.FAILED
+    assert job.finished_at == failed_at
+    assert job.last_error_type == type(error).__name__
+    assert job.last_error_message == str(error)[:255]
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.next_attempt_at is None
+    assert job.attempt_count == 1
+
+    assert attempt.status == JobAttemptStatus.FAILED
+    assert attempt.finished_at == failed_at
+    assert attempt.error_type == type(error).__name__
+    assert attempt.error_message == str(error)[:255]
+    assert attempt.retryable is False
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == len(original_messages)
+    assert {message.id for message in messages} == original_message_ids
+
+
+def test_handle_claimed_job_error_rejects_naive_timestamp(
+    db_session, claimed_job_factory
+):
+    claim_time = datetime(2026, 10, 2, 12, 0, tzinfo=UTC)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="test-key-123",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+
+    assert execution_token is not None
+
+    db_session.commit()
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_messages = db_session.scalars(stmt).all()
+
+    assert len(original_messages) == 1
+
+    original_message_ids = {message.id for message in original_messages}
+
+    failed_at = datetime(2026, 10, 2, 12, 3)
+    error = SQLAlchemyTimeoutError("Connection pool timeout")
+
+    with pytest.raises(ValueError, match="failed_at must be timezone-aware"):
+        handle_claimed_job_error(
+            db=db_session,
+            job_id=job_id,
+            execution_token=execution_token,
+            error=error,
+            failed_at=failed_at,
+        )
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == execution_token
+    assert job.attempt_count == 1
+    assert job.next_attempt_at is None
+    assert job.finished_at is None
+    assert job.last_error_type is None
+    assert job.last_error_message is None
+
+    assert attempt.status == JobAttemptStatus.RUNNING
+    assert attempt.execution_token == execution_token
+    assert attempt.finished_at is None
+    assert attempt.error_type is None
+    assert attempt.error_message is None
+    assert attempt.retryable is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == len(original_messages)
+    assert {message.id for message in messages} == original_message_ids
