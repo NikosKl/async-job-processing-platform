@@ -1,13 +1,19 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from sqlalchemy import select
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeOutError
 
-from app.domain.enums import JobAttemptStatus, JobStatus, RepositoryStatus
-from app.models import Job, JobAttempt, RepositoryAnalysisItem
+from app.domain.enums import (
+    JobAttemptStatus,
+    JobStatus,
+    OutboxEventType,
+    RepositoryStatus,
+)
+from app.models import Job, JobAttempt, OutboxMessage, RepositoryAnalysisItem
 from app.providers.github import github_client_context
 from app.repositories.user import create_user
 from app.schemas.jobs import CreateJobRequest, RepositoryBatchAnalysisInput
@@ -791,3 +797,119 @@ def test_process_job_does_not_reexecute_completed_job(test_session_factory):
             )
             for item in items
         ] == original_items
+
+
+def test_process_job_schedules_retry_after_execution_failure(test_session_factory):
+    reference_time = datetime(2026, 11, 13, 14, 30, tzinfo=UTC)
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(repositories=["FastApi/FastApi"]),
+    )
+
+    with test_session_factory() as db:
+        user = create_user(
+            db=db,
+            email="user@example.com",
+            hashed_password="hashed_password",
+        )
+
+        job = create_job(
+            db=db,
+            user_id=user.id,
+            request=request,
+            idempotency_key="test-key-123",
+            request_hash=hash_job_request(request),
+        )
+
+        job_id = job.id
+        db.commit()
+
+    with test_session_factory() as db:
+        job = db.get(Job, job_id)
+
+        assert job is not None
+        assert job.status == JobStatus.QUEUED
+        assert job.attempt_count == 0
+
+        stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+        outbox_messages = db.scalars(stmt).all()
+        original_message_ids = {message.id for message in outbox_messages}
+
+        assert len(original_message_ids) == 1
+
+        execution_error = SQLAlchemyTimeOutError("Connection pool timeout")
+
+        with (
+            patch("app.worker.tasks.DBSession", new=test_session_factory),
+            patch(
+                "app.worker.tasks._execute_job_with_github",
+                new_callable=AsyncMock,
+                side_effect=execution_error,
+            ) as execute_mock,
+            patch("app.worker.tasks.datetime", wraps=datetime) as datetime_mock,
+        ):
+            datetime_mock.now.return_value = reference_time
+
+            process_job.run(str(job_id))
+
+        execute_mock.assert_called_once()
+
+    with test_session_factory() as db:
+        job = db.get(Job, job_id)
+
+        assert job is not None
+        assert job.status == JobStatus.RETRYING
+        assert job.attempt_count == 1
+        assert job.next_attempt_at == reference_time + timedelta(seconds=30)
+        assert job.last_error_type == "TimeoutError"
+        assert job.last_error_message == "Connection pool timeout"
+        assert job.execution_token is None
+        assert job.lease_expires_at is None
+        assert job.finished_at is None
+
+        stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+        attempts = db.scalars(stmt).all()
+
+        assert len(attempts) == 1
+        attempt = attempts[0]
+
+        assert attempt.attempt_number == 1
+        assert attempt.status == JobAttemptStatus.FAILED
+        assert attempt.retryable is True
+        assert attempt.finished_at == reference_time
+        assert attempt.error_type == "TimeoutError"
+        assert attempt.error_message == "Connection pool timeout"
+
+        stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+        outbox_messages = db.scalars(stmt).all()
+
+        new_messages = [
+            message
+            for message in outbox_messages
+            if message.id not in original_message_ids
+        ]
+
+        assert len(new_messages) == 1
+
+        retry_message = new_messages[0]
+
+        assert retry_message.event_type == OutboxEventType.PROCESS_JOB
+        assert retry_message.available_at == job.next_attempt_at
+        assert retry_message.published_at is None
+
+        stmt = select(RepositoryAnalysisItem).where(
+            RepositoryAnalysisItem.job_id == job_id
+        )
+        items = db.scalars(stmt).all()
+
+        assert len(items) == 1
+
+        item = items[0]
+
+        assert item.status == RepositoryStatus.PENDING
+        assert item.attempt_count == 0
+        assert item.completed_at is None
+
+        assert job.progress_completed == 0
+        assert job.progress_total == 1
