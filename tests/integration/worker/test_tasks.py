@@ -842,20 +842,20 @@ def test_process_job_schedules_retry_after_execution_failure(test_session_factor
 
         execution_error = SQLAlchemyTimeOutError("Connection pool timeout")
 
-        with (
-            patch("app.worker.tasks.DBSession", new=test_session_factory),
-            patch(
-                "app.worker.tasks._execute_job_with_github",
-                new_callable=AsyncMock,
-                side_effect=execution_error,
-            ) as execute_mock,
-            patch("app.worker.tasks.datetime", wraps=datetime) as datetime_mock,
-        ):
-            datetime_mock.now.return_value = reference_time
+    with (
+        patch("app.worker.tasks.DBSession", new=test_session_factory),
+        patch(
+            "app.worker.tasks._execute_job_with_github",
+            new_callable=AsyncMock,
+            side_effect=execution_error,
+        ) as execute_mock,
+        patch("app.worker.tasks.datetime", wraps=datetime) as datetime_mock,
+    ):
+        datetime_mock.now.return_value = reference_time
 
-            process_job.run(str(job_id))
+        process_job.run(str(job_id))
 
-        execute_mock.assert_called_once()
+    execute_mock.assert_called_once()
 
     with test_session_factory() as db:
         job = db.get(Job, job_id)
@@ -1233,3 +1233,313 @@ def test_process_job_retry_resumes_pending_items(test_session_factory):
             assert second_attempt.finished_at == job.finished_at
             assert second_attempt.error_type is None
             assert second_attempt.error_message is None
+
+
+def test_process_job_permanent_execution_error_fails_job(test_session_factory):
+    reference_time = datetime(2026, 12, 8, 14, 30, tzinfo=UTC)
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(repositories=["FastApi/FastApi"]),
+    )
+
+    with test_session_factory() as db:
+        user = create_user(
+            db=db,
+            email="user@example.com",
+            hashed_password="hashed_password",
+        )
+
+        job = create_job(
+            db=db,
+            user_id=user.id,
+            request=request,
+            idempotency_key="test-key-123",
+            request_hash=hash_job_request(request),
+        )
+
+        job_id = job.id
+        db.commit()
+
+    with test_session_factory() as db:
+        job = db.get(Job, job_id)
+
+        assert job is not None
+        assert job.status == JobStatus.QUEUED
+        assert job.attempt_count == 0
+
+        stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+        messages = db.scalars(stmt).all()
+
+        original_message_ids = {message.id for message in messages}
+
+        assert len(original_message_ids) == 1
+
+    execution_error = RuntimeError("execution failed")
+
+    with (
+        patch("app.worker.tasks.DBSession", new=test_session_factory),
+        patch(
+            "app.worker.tasks._execute_job_with_github",
+            new_callable=AsyncMock,
+            side_effect=execution_error,
+        ) as execute_mock,
+        patch("app.worker.tasks.datetime", wraps=datetime) as datetime_mock,
+    ):
+        datetime_mock.now.return_value = reference_time
+
+        process_job.run(str(job_id))
+
+    execute_mock.assert_awaited_once()
+
+    with test_session_factory() as db:
+        job = db.get(Job, job_id)
+
+        assert job is not None
+        assert job.status == JobStatus.FAILED
+        assert job.attempt_count == 1
+        assert job.next_attempt_at is None
+        assert job.last_error_type == "RuntimeError"
+        assert job.last_error_message == "execution failed"
+        assert job.execution_token is None
+        assert job.lease_expires_at is None
+        assert job.finished_at == reference_time
+        assert job.progress_total == 1
+        assert job.progress_completed == 0
+
+        stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+        attempts = db.scalars(stmt).all()
+
+        assert len(attempts) == 1
+
+        attempt = attempts[0]
+
+        assert attempt.attempt_number == 1
+        assert attempt.status == JobAttemptStatus.FAILED
+        assert attempt.retryable is False
+        assert attempt.finished_at == reference_time
+        assert attempt.error_type == "RuntimeError"
+        assert attempt.error_message == "execution failed"
+
+        stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+        messages = db.scalars(stmt).all()
+
+        assert len(messages) == 1
+
+        new_messages = [
+            message for message in messages if message.id not in original_message_ids
+        ]
+
+        assert len(new_messages) == 0
+
+        stmt = select(RepositoryAnalysisItem).where(
+            RepositoryAnalysisItem.job_id == job_id
+        )
+        items = db.scalars(stmt).all()
+
+        assert len(items) == 1
+        assert items[0].status == RepositoryStatus.PENDING
+
+
+def test_process_job_exhausted_retries_fail_job(test_session_factory):
+    reference_time = datetime(2026, 12, 8, 14, 30, tzinfo=UTC)
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(repositories=["FastApi/FastApi"]),
+    )
+
+    with test_session_factory() as db:
+        user = create_user(
+            db=db,
+            email="user@example.com",
+            hashed_password="hashed_password",
+        )
+
+        job = create_job(
+            db=db,
+            user_id=user.id,
+            request=request,
+            idempotency_key="test-key-123",
+            request_hash=hash_job_request(request),
+        )
+
+        job_id = job.id
+        db.commit()
+
+    with test_session_factory() as db:
+        job = db.get(Job, job_id)
+
+        assert job is not None
+        assert job.status == JobStatus.QUEUED
+        assert job.attempt_count == 0
+        assert job.max_attempts == 3
+
+        stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+        messages = db.scalars(stmt).all()
+
+        original_message_ids = {message.id for message in messages}
+
+        assert len(original_message_ids) == 1
+
+    execution_error = SQLAlchemyTimeOutError("connection pool timeout")
+
+    with (
+        patch("app.worker.tasks.DBSession", new=test_session_factory),
+        patch(
+            "app.worker.tasks._execute_job_with_github",
+            new_callable=AsyncMock,
+            side_effect=execution_error,
+        ) as execute_mock,
+        patch("app.worker.tasks.datetime", wraps=datetime) as datetime_mock,
+    ):
+        datetime_mock.now.return_value = reference_time
+
+        process_job.run(str(job_id))
+
+        execute_mock.assert_awaited_once()
+
+        with test_session_factory() as db:
+            job = db.get(Job, job_id)
+
+            assert job is not None
+            assert job.status == JobStatus.RETRYING
+            assert job.attempt_count == 1
+            assert job.next_attempt_at == reference_time + timedelta(seconds=30)
+            assert job.finished_at is None
+            assert job.execution_token is None
+            assert job.lease_expires_at is None
+
+            first_retry_at = job.next_attempt_at
+
+        datetime_mock.now.return_value = first_retry_at
+
+        process_job.run(str(job_id))
+
+        assert execute_mock.await_count == 2
+
+        with test_session_factory() as db:
+            job = db.get(Job, job_id)
+
+            assert job is not None
+            assert job.status == JobStatus.RETRYING
+            assert job.attempt_count == 2
+            assert job.next_attempt_at == first_retry_at + timedelta(seconds=60)
+            assert job.finished_at is None
+            assert job.execution_token is None
+            assert job.lease_expires_at is None
+
+            second_retry_at = job.next_attempt_at
+
+        datetime_mock.now.return_value = second_retry_at
+
+        process_job.run(str(job_id))
+
+        assert execute_mock.await_count == 3
+
+        with test_session_factory() as db:
+            job = db.get(Job, job_id)
+
+            assert job is not None
+            assert job.status == JobStatus.FAILED
+            assert job.finished_at == second_retry_at
+            assert job.attempt_count == 3
+            assert job.next_attempt_at is None
+            assert job.last_error_type == "TimeoutError"
+            assert job.last_error_message == "connection pool timeout"
+            assert job.execution_token is None
+            assert job.lease_expires_at is None
+            assert job.progress_total == 1
+            assert job.progress_completed == 0
+
+            stmt = (
+                select(JobAttempt)
+                .where(JobAttempt.job_id == job_id)
+                .order_by(JobAttempt.attempt_number)
+            )
+
+            attempts = db.scalars(stmt).all()
+
+            assert len(attempts) == 3
+
+            assert attempts[0].attempt_number == 1
+            assert attempts[0].finished_at == reference_time
+            assert attempts[1].attempt_number == 2
+            assert attempts[1].finished_at == first_retry_at
+            assert attempts[2].attempt_number == 3
+            assert attempts[2].finished_at == second_retry_at
+
+            for attempt in attempts:
+                assert attempt.status == JobAttemptStatus.FAILED
+                assert attempt.retryable is True
+                assert attempt.error_type == "TimeoutError"
+                assert attempt.error_message == "connection pool timeout"
+
+            execution_tokens = {attempt.execution_token for attempt in attempts}
+
+            assert len(execution_tokens) == 3
+            assert None not in execution_tokens
+
+            stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+            messages = db.scalars(stmt).all()
+
+            assert len(messages) == 3
+
+            new_messages = [
+                message
+                for message in messages
+                if message.id not in original_message_ids
+            ]
+
+            assert len(new_messages) == 2
+
+            for message in new_messages:
+                assert message.event_type == OutboxEventType.PROCESS_JOB
+                assert message.published_at is None
+
+            available_times = {message.available_at for message in new_messages}
+
+            assert available_times == {first_retry_at, second_retry_at}
+
+            final_attempt_ids = {attempt.id for attempt in attempts}
+            final_message_ids = {message.id for message in messages}
+
+        datetime_mock.now.return_value = second_retry_at + timedelta(seconds=60)
+
+        process_job.run(str(job_id))
+
+        assert execute_mock.call_count == 3
+        assert execute_mock.await_count == 3
+
+        with test_session_factory() as db:
+            job = db.get(Job, job_id)
+
+            assert job is not None
+            assert job.status == JobStatus.FAILED
+            assert job.attempt_count == 3
+            assert job.finished_at == second_retry_at
+            assert job.next_attempt_at is None
+            assert job.execution_token is None
+            assert job.lease_expires_at is None
+            assert job.last_error_type == "TimeoutError"
+            assert job.last_error_message == "connection pool timeout"
+            assert job.progress_completed == 0
+            assert job.progress_total == 1
+
+            stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+            attempts = db.scalars(stmt).all()
+
+            assert {attempt.id for attempt in attempts} == final_attempt_ids
+
+            stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+            messages = db.scalars(stmt).all()
+
+            assert {message.id for message in messages} == final_message_ids
+
+            stmt = select(RepositoryAnalysisItem).where(
+                RepositoryAnalysisItem.job_id == job_id
+            )
+            items = db.scalars(stmt).all()
+
+            assert len(items) == 1
+            assert items[0].status == RepositoryStatus.PENDING
