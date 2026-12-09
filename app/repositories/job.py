@@ -115,3 +115,37 @@ def increment_job_progress(
     db.flush()
 
     return job
+
+
+def renew_job_lease(
+    db: Session,
+    job_id: uuid.UUID,
+    execution_token: uuid.UUID,
+    current_time: datetime,
+    lease_expires_at: datetime,
+) -> bool:
+
+    if current_time.tzinfo is None or current_time.utcoffset() is None:
+        raise ValueError("current_time must be timezone-aware")
+
+    if lease_expires_at.tzinfo is None or lease_expires_at.utcoffset() is None:
+        raise ValueError("lease_expires_at must be timezone-aware")
+
+    if lease_expires_at <= current_time:
+        raise ValueError("lease_expires_at must be later than current_time")
+
+    stmt = (
+        update(Job)
+        .where(
+            Job.id == job_id,
+            Job.status == JobStatus.RUNNING,
+            Job.execution_token == execution_token,
+            Job.lease_expires_at.is_not(None),
+            Job.lease_expires_at > current_time,
+            Job.lease_expires_at <= lease_expires_at,
+        )
+        .values(lease_expires_at=lease_expires_at)
+        .returning(Job.id)
+    )
+
+    return db.scalars(stmt).one_or_none() is not None
