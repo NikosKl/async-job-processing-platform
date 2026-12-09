@@ -139,10 +139,12 @@ def test_process_job_unsuccessful_claim_returns_normally():
             with patch(
                 "app.worker.tasks._execute_job_with_github", new_callable=AsyncMock
             ) as execute_mock:
-                process_job.run(job_id)
+                with patch("app.worker.tasks.handle_claimed_job_error") as handler_mock:
+                    process_job.run(job_id)
 
     claim_mock.assert_called_once()
     execute_mock.assert_not_called()
+    handler_mock.assert_not_called()
 
 
 def test_process_job_closes_session_after_success():
@@ -169,10 +171,12 @@ def test_process_job_closes_session_and_propagates_service_error():
             "app.worker.tasks.claim_job_for_execution",
             side_effect=RuntimeError("claim failed"),
         ):
-            with pytest.raises(RuntimeError, match="claim failed"):
-                process_job.run(job_id)
+            with patch("app.worker.tasks.handle_claimed_job_error") as handler_mock:
+                with pytest.raises(RuntimeError, match="claim failed"):
+                    process_job.run(job_id)
 
     fake_session.close.assert_called_once()
+    handler_mock.assert_not_called()
 
 
 def test_process_job_rejects_invalid_uuid_before_opening_session():
@@ -252,9 +256,11 @@ def test_process_job_successful_claim_calls_execution_service():
             with patch(
                 "app.worker.tasks._execute_job_with_github", new_callable=AsyncMock
             ) as execute_mock:
-                process_job.run(job_id)
+                with patch("app.worker.tasks.handle_claimed_job_error") as handler_mock:
+                    process_job.run(job_id)
 
     execute_mock.assert_awaited_once()
+    handler_mock.assert_not_called()
 
     called_kwargs = execute_mock.call_args.kwargs
 
@@ -290,25 +296,96 @@ def test_process_job_closes_session_after_execution(execution_result):
     client_mock.return_value.__aexit__.assert_called_once()
 
 
-def test_process_job_closes_session_and_propagates_execution_error():
+def test_process_job_closes_session_and_handles_execution_error():
     job_id = str(uuid.uuid4())
     execution_token = uuid.uuid4()
+    execution_error = RuntimeError("execution failed")
 
     with patch("app.worker.tasks.DBSession") as session_factory_mock:
         with patch("app.worker.tasks.claim_job_for_execution") as claim_mock:
             claim_mock.return_value.execution_token = execution_token
-            with patch("app.worker.tasks.github_client_context") as client_mock:
+            with patch("app.worker.tasks.github_client_context"):
                 with patch(
                     "app.worker.tasks.execute_claimed_job_async",
                     new_callable=AsyncMock,
-                    side_effect=RuntimeError("execution failed"),
+                    side_effect=execution_error,
                 ) as execute_mock:
-                    with pytest.raises(RuntimeError, match="execution failed"):
+                    with patch(
+                        "app.worker.tasks.handle_claimed_job_error",
+                        return_value=True,
+                    ) as handler_mock:
                         process_job.run(job_id)
 
     execute_mock.assert_called_once()
+    handler_mock.assert_called_once()
+
+    kwargs = handler_mock.call_args.kwargs
+
+    assert kwargs["db"] is session_factory_mock.return_value
+    assert kwargs["job_id"] == uuid.UUID(job_id)
+    assert kwargs["execution_token"] == execution_token
+    assert kwargs["error"] is execution_error
+    assert kwargs["failed_at"].tzinfo is UTC
+
     session_factory_mock.return_value.close.assert_called_once()
-    client_mock.return_value.__aexit__.assert_called_once()
+
+
+def test_process_job_returns_normally_when_error_handler_rejects_ownership():
+    job_id = str(uuid.uuid4())
+    execution_token = uuid.uuid4()
+    execution_error = RuntimeError("execution failed")
+
+    with patch("app.worker.tasks.DBSession") as session_factory_mock:
+        with patch("app.worker.tasks.claim_job_for_execution") as claim_mock:
+            claim_mock.return_value.execution_token = execution_token
+            with patch("app.worker.tasks.github_client_context"):
+                with patch(
+                    "app.worker.tasks.execute_claimed_job_async",
+                    new_callable=AsyncMock,
+                    side_effect=execution_error,
+                ):
+                    with patch(
+                        "app.worker.tasks.handle_claimed_job_error", return_value=False
+                    ) as handler_mock:
+                        process_job.run(job_id)
+
+    handler_mock.assert_called_once()
+    assert handler_mock.return_value is False
+    session_factory_mock.return_value.close.assert_called_once()
+
+    assert handler_mock.call_args.kwargs["error"] is execution_error
+
+
+def test_process_job_propagates_error_handler_exception_and_closes_session():
+    job_id = str(uuid.uuid4())
+    execution_token = uuid.uuid4()
+    execution_error = RuntimeError("execution failed")
+    handler_error = RuntimeError("error handling failed")
+
+    with patch("app.worker.tasks.DBSession") as session_factory_mock:
+        with patch("app.worker.tasks.claim_job_for_execution") as claim_mock:
+            claim_mock.return_value.execution_token = execution_token
+            with patch("app.worker.tasks.github_client_context"):
+                with patch(
+                    "app.worker.tasks.execute_claimed_job_async",
+                    new_callable=AsyncMock,
+                    side_effect=execution_error,
+                ):
+                    with patch(
+                        "app.worker.tasks.handle_claimed_job_error",
+                        side_effect=handler_error,
+                    ) as handler_mock:
+                        with pytest.raises(
+                            RuntimeError, match="error handling failed"
+                        ) as exc_info:
+                            process_job.run(job_id)
+
+    assert exc_info.value is handler_error
+
+    handler_mock.assert_called_once()
+    assert handler_mock.call_args.kwargs["error"] is execution_error
+
+    session_factory_mock.return_value.close.assert_called_once()
 
 
 @pytest.mark.parametrize(

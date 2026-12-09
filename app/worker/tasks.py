@@ -9,6 +9,7 @@ from app.db.session import DBSession
 from app.providers.github import github_client_context
 from app.services.job_execution_service import (
     execute_claimed_job_async,
+    handle_claimed_job_error,
 )
 from app.services.job_service import claim_job_for_execution
 from app.services.outbox_publisher import publish_outbox_batch
@@ -75,12 +76,21 @@ def process_job(job_id: str) -> None:
         if execution_token is None:
             raise RuntimeError("claimed job is missing execution token")
 
-        asyncio.run(
-            _execute_job_with_github(
+        try:
+            asyncio.run(
+                _execute_job_with_github(
+                    db=db,
+                    job_id=parsed_job_id,
+                    execution_token=execution_token,
+                )
+            )
+        except Exception as error:  # noqa: BLE001
+            handle_claimed_job_error(
                 db=db,
                 job_id=parsed_job_id,
                 execution_token=execution_token,
+                error=error,
+                failed_at=datetime.now(UTC),
             )
-        )
     finally:
         db.close()

@@ -6,7 +6,13 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.domain.enums import JobAttemptStatus, JobStatus, RepositoryStatus
+from app.domain.enums import (
+    JobAttemptStatus,
+    JobStatus,
+    OutboxEventType,
+    RepositoryStatus,
+)
+from app.domain.job_retries import calculate_job_retry_at
 from app.domain.repository_analysis import (
     RepositoryAnalysisFailure,
     RepositoryAnalysisItemInput,
@@ -14,12 +20,18 @@ from app.domain.repository_analysis import (
     RepositoryAnalysisSuccess,
     classify_repository_activity,
 )
-from app.models import Job, JobAttempt, RepositoryAnalysisItem
+from app.models import (
+    Job,
+    JobAttempt,
+    OutboxMessage,
+    RepositoryAnalysisItem,
+)
 from app.repositories.job import increment_job_progress
 from app.repositories.repository_analysis_item import (
     persist_failed_item_result,
     persist_successful_item_result,
 )
+from app.services.job_errors import classify_job_error
 from app.services.repository_analysis_handler import (
     RepositoryProvider,
     analyze_repositories_with_retries,
@@ -329,3 +341,227 @@ async def execute_claimed_job_async(
     )
 
     return completed_job
+
+
+def fail_claimed_job(
+    db: Session,
+    job_id: uuid.UUID,
+    execution_token: uuid.UUID,
+    error_type: str,
+    error_message: str,
+    retryable: bool,
+    failed_at: datetime,
+) -> bool:
+
+    if failed_at.tzinfo is None or failed_at.utcoffset() is None:
+        raise ValueError("failed_at must be timezone-aware")
+
+    try:
+        stmt = (
+            select(Job)
+            .where(Job.id == job_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        job = db.scalars(stmt).one_or_none()
+
+        if job is None:
+            db.rollback()
+            return False
+        if job.status != JobStatus.RUNNING:
+            db.rollback()
+            return False
+        if job.execution_token != execution_token:
+            db.rollback()
+            return False
+
+        stmt = (
+            select(JobAttempt)
+            .where(
+                JobAttempt.job_id == job_id,
+                JobAttempt.attempt_number == job.attempt_count,
+            )
+            .execution_options(populate_existing=True)
+        )
+
+        attempt = db.scalars(stmt).one_or_none()
+
+        if attempt is None:
+            raise RuntimeError("JobAttempt not found")
+
+        if attempt.status != JobAttemptStatus.RUNNING:
+            raise RuntimeError("JobAttempt is not running")
+
+        if attempt.execution_token != execution_token:
+            raise RuntimeError("JobAttempt execution token mismatch")
+
+        attempt.status = JobAttemptStatus.FAILED
+        attempt.finished_at = failed_at
+        attempt.error_type = error_type[:255]
+        attempt.error_message = error_message[:255]
+        attempt.retryable = retryable
+
+        job.status = JobStatus.FAILED
+        job.finished_at = failed_at
+        job.last_error_type = error_type[:255]
+        job.last_error_message = error_message[:255]
+        job.execution_token = None
+        job.lease_expires_at = None
+        job.next_attempt_at = None
+
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
+
+
+def schedule_claimed_job_retry(
+    db: Session,
+    job_id: uuid.UUID,
+    execution_token: uuid.UUID,
+    error_type: str,
+    error_message: str,
+    failed_at: datetime,
+) -> bool:
+
+    if failed_at.tzinfo is None or failed_at.utcoffset() is None:
+        raise ValueError("failed_at must be timezone-aware")
+
+    try:
+        stmt = (
+            select(Job)
+            .where(Job.id == job_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        job = db.scalars(stmt).one_or_none()
+
+        if job is None:
+            db.rollback()
+            return False
+        if job.status != JobStatus.RUNNING:
+            db.rollback()
+            return False
+        if execution_token != job.execution_token:
+            db.rollback()
+            return False
+
+        stmt = (
+            select(JobAttempt)
+            .where(
+                JobAttempt.job_id == job_id,
+                JobAttempt.attempt_number == job.attempt_count,
+            )
+            .execution_options(populate_existing=True)
+        )
+
+        attempt = db.scalars(stmt).one_or_none()
+
+        if attempt is None:
+            raise RuntimeError("JobAttempt not found")
+        if attempt.status != JobAttemptStatus.RUNNING:
+            raise RuntimeError("JobAttempt is not running")
+        if attempt.execution_token != execution_token:
+            raise RuntimeError("JobAttempt execution token mismatch")
+
+        if job.attempt_count >= job.max_attempts:
+            db.rollback()
+            return False
+
+        next_attempt_at = calculate_job_retry_at(
+            attempt_number=job.attempt_count,
+            failed_at=failed_at,
+        )
+
+        if next_attempt_at is None:
+            db.rollback()
+            return False
+
+        attempt.status = JobAttemptStatus.FAILED
+        attempt.finished_at = failed_at
+        attempt.error_type = error_type[:255]
+        attempt.error_message = error_message[:255]
+        attempt.retryable = True
+
+        job.status = JobStatus.RETRYING
+        job.next_attempt_at = next_attempt_at
+        job.last_error_type = error_type[:255]
+        job.last_error_message = error_message[:255]
+        job.execution_token = None
+        job.lease_expires_at = None
+        job.finished_at = None
+
+        new_outbox_message = OutboxMessage(
+            job_id=job_id,
+            event_type=OutboxEventType.PROCESS_JOB,
+            available_at=next_attempt_at,
+        )
+
+        db.add(new_outbox_message)
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
+
+
+def handle_claimed_job_error(
+    db: Session,
+    job_id: uuid.UUID,
+    execution_token: uuid.UUID,
+    error: Exception,
+    failed_at: datetime,
+) -> bool:
+
+    db.rollback()
+
+    if failed_at.tzinfo is None or failed_at.utcoffset() is None:
+        raise ValueError("failed_at must be timezone-aware")
+    try:
+        stmt = (
+            select(Job)
+            .where(Job.id == job_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        job = db.scalars(stmt).one_or_none()
+
+        if job is None:
+            db.rollback()
+            return False
+        if job.status != JobStatus.RUNNING:
+            db.rollback()
+            return False
+        if execution_token != job.execution_token:
+            db.rollback()
+            return False
+
+        classified_exception = classify_job_error(error)
+        retryable = classified_exception == "RETRYABLE"
+
+        if retryable and job.attempt_count < job.max_attempts:
+            return schedule_claimed_job_retry(
+                db=db,
+                job_id=job_id,
+                execution_token=execution_token,
+                error_type=type(error).__name__,
+                error_message=str(error),
+                failed_at=failed_at,
+            )
+        else:
+            return fail_claimed_job(
+                db=db,
+                job_id=job_id,
+                execution_token=execution_token,
+                error_type=type(error).__name__,
+                error_message=str(error),
+                retryable=retryable,
+                failed_at=failed_at,
+            )
+    except Exception:
+        db.rollback()
+        raise
