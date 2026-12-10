@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.session import DBSession
+from app.domain.exceptions import ExecutionOwnershipLost
 from app.providers.github import github_client_context
 from app.services.job_execution_service import (
     execute_claimed_job_async,
@@ -14,6 +15,7 @@ from app.services.job_execution_service import (
 from app.services.job_service import claim_job_for_execution
 from app.services.outbox_publisher import publish_outbox_batch
 from app.worker.celery_app import celery_app
+from app.worker.heartbeat import run_job_heartbeat
 
 OUTBOX_BATCH_SIZE = 100
 LEASE_DURATION = timedelta(minutes=10)
@@ -52,6 +54,47 @@ async def _execute_job_with_github(
         )
 
 
+async def _execute_job_with_heartbeat(
+    db: Session,
+    job_id: UUID,
+    execution_token: UUID,
+) -> None:
+    execution_task = asyncio.create_task(
+        _execute_job_with_github(
+            db=db,
+            job_id=job_id,
+            execution_token=execution_token,
+        )
+    )
+    heartbeat_task = asyncio.create_task(
+        run_job_heartbeat(
+            job_id=job_id,
+            execution_token=execution_token,
+            session_factory=DBSession,
+            lease_duration=LEASE_DURATION,
+            renewal_interval=60.0,
+        )
+    )
+
+    try:
+        await asyncio.wait(
+            {execution_task, heartbeat_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if execution_task.done():
+            await execution_task
+            return
+        await heartbeat_task
+    finally:
+        if not execution_task.done():
+            execution_task.cancel()
+        if not heartbeat_task.done():
+            heartbeat_task.cancel()
+
+        await asyncio.gather(execution_task, heartbeat_task, return_exceptions=True)
+
+
 @celery_app.task(name="process_job")
 def process_job(job_id: str) -> None:
 
@@ -78,12 +121,14 @@ def process_job(job_id: str) -> None:
 
         try:
             asyncio.run(
-                _execute_job_with_github(
+                _execute_job_with_heartbeat(
                     db=db,
                     job_id=parsed_job_id,
                     execution_token=execution_token,
                 )
             )
+        except ExecutionOwnershipLost:
+            return
         except Exception as error:  # noqa: BLE001
             handle_claimed_job_error(
                 db=db,
