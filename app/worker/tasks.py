@@ -12,6 +12,7 @@ from app.services.job_execution_service import (
     execute_claimed_job_async,
     handle_claimed_job_error,
 )
+from app.services.job_recovery_service import recover_expired_jobs_batch
 from app.services.job_service import claim_job_for_execution
 from app.services.outbox_publisher import publish_outbox_batch
 from app.worker.celery_app import celery_app
@@ -139,3 +140,12 @@ def process_job(job_id: str) -> None:
             )
     finally:
         db.close()
+
+
+@celery_app.task(name="run_expired_job_recovery_batch")
+def run_expired_job_recovery_batch() -> int:
+    recovery_time = datetime.now(UTC)
+
+    return recover_expired_jobs_batch(
+        session_factory=DBSession, recovery_time=recovery_time, limit=100
+    )

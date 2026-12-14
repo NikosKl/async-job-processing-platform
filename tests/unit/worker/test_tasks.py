@@ -1,7 +1,7 @@
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
@@ -15,6 +15,7 @@ from app.worker.tasks import (
     _execute_job_with_github,
     _execute_job_with_heartbeat,
     process_job,
+    run_expired_job_recovery_batch,
     run_outbox_publisher_batch,
 )
 
@@ -997,3 +998,109 @@ def test_process_job_handles_heartbeat_database_error(monkeypatch):
     )
 
     db.close.assert_called_once_with()
+
+
+def test_run_expired_job_recovery_batch_is_registered():
+    assert run_expired_job_recovery_batch.name == "run_expired_job_recovery_batch"
+    assert "run_expired_job_recovery_batch" in celery_app.tasks
+
+
+def test_run_expired_job_recovery_batch_passes_correct_arguments(monkeypatch):
+    current_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+
+    recovery_mock = MagicMock(return_value=3)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.recover_expired_jobs_batch",
+        recovery_mock,
+    )
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.return_value = current_time
+
+    monkeypatch.setattr(
+        "app.worker.tasks.datetime",
+        datetime_mock,
+    )
+
+    run_expired_job_recovery_batch()
+
+    datetime_mock.now.assert_called_once_with(UTC)
+    recovery_mock.assert_called_once_with(
+        session_factory=DBSession, recovery_time=current_time, limit=100
+    )
+
+
+@pytest.mark.parametrize(
+    "recovered_count",
+    [
+        pytest.param(0, id="no_jobs_recovered"),
+        pytest.param(3, id="jobs_recovered"),
+    ],
+)
+def test_run_expired_job_recovery_batch_returns_recovered_count(
+    monkeypatch, recovered_count
+):
+    recovery_mock = MagicMock(return_value=recovered_count)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.recover_expired_jobs_batch",
+        recovery_mock,
+    )
+
+    result = run_expired_job_recovery_batch()
+
+    assert result == recovered_count
+    recovery_mock.assert_called_once()
+
+
+def test_run_expired_job_recovery_batch_propagates_error(monkeypatch):
+    error = SQLAlchemyError("Recovery failed")
+    recovery_mock = MagicMock(side_effect=error)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.recover_expired_jobs_batch",
+        recovery_mock,
+    )
+
+    with pytest.raises(SQLAlchemyError) as exc_info:
+        run_expired_job_recovery_batch()
+
+    assert exc_info.value is error
+    recovery_mock.assert_called_once()
+
+
+def test_run_expired_job_recovery_batch_uses_fresh_timestamp(monkeypatch):
+    first_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+    second_time = first_time + timedelta(minutes=1)
+
+    recovery_mock = MagicMock(return_value=0)
+    datetime_mock = MagicMock()
+    datetime_mock.now.side_effect = [first_time, second_time]
+
+    monkeypatch.setattr(
+        "app.worker.tasks.recover_expired_jobs_batch",
+        recovery_mock,
+    )
+    monkeypatch.setattr(
+        "app.worker.tasks.datetime",
+        datetime_mock,
+    )
+
+    run_expired_job_recovery_batch()
+    run_expired_job_recovery_batch()
+
+    assert datetime_mock.now.call_args_list == [call(UTC), call(UTC)]
+
+    assert recovery_mock.call_args_list == [
+        call(
+            session_factory=DBSession,
+            recovery_time=first_time,
+            limit=100,
+        ),
+        call(
+            session_factory=DBSession,
+            recovery_time=second_time,
+            limit=100,
+        ),
+    ]
