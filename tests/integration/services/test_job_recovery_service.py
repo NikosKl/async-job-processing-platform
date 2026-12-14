@@ -12,11 +12,21 @@ from app.domain.enums import (
     OutboxEventType,
     RepositoryStatus,
 )
-from app.domain.repository_analysis import RepositoryAnalysisResult
+from app.domain.repository_analysis import (
+    RepositoryAnalysisFailure,
+    RepositoryAnalysisResult,
+)
 from app.models import Job, JobAttempt, OutboxMessage, RepositoryAnalysisItem
+from app.repositories.job import renew_job_lease
 from app.repositories.user import create_user
 from app.schemas.jobs import CreateJobRequest, RepositoryBatchAnalysisInput
-from app.services.job_execution_service import save_item_result_and_update_progress
+from app.services.job_execution_service import (
+    complete_claimed_job,
+    fail_claimed_job,
+    save_item_failure_and_update_progress,
+    save_item_result_and_update_progress,
+    schedule_claimed_job_retry,
+)
 from app.services.job_recovery_service import (
     recover_expired_job,
     recover_expired_jobs_batch,
@@ -1520,3 +1530,926 @@ def test_concurrent_recovery_does_not_duplicate_dispatch(test_session_factory):
         assert new_messages[0].event_type == OutboxEventType.PROCESS_JOB
         assert new_messages[0].available_at == expected_next_attempt_at
         assert new_messages[0].published_at is None
+
+
+def test_recovered_job_rejects_stale_item_success(db_session, claimed_job_factory):
+    claim_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+    recovery_time = claim_time + timedelta(minutes=11)
+    lease_duration = timedelta(minutes=10)
+
+    _, _, claimed_job, items = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="test-key-123",
+    )
+
+    job_id = claimed_job.id
+    item_id = items[0].id
+    token_a = claimed_job.execution_token
+
+    assert token_a is not None
+
+    recovered = recover_expired_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=token_a,
+        recovery_time=recovery_time,
+    )
+
+    assert recovered is True
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.RETRYING
+    assert job.execution_token is None
+    assert job.next_attempt_at is not None
+
+    second_claim_time = job.next_attempt_at
+
+    second_claim = claim_job_for_execution(
+        db=db_session,
+        job_id=job_id,
+        claim_time=second_claim_time,
+        lease_duration=lease_duration,
+    )
+
+    assert second_claim is not None
+
+    token_b = second_claim.execution_token
+
+    assert token_b is not None
+    assert token_b != token_a
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.attempt_count == 2
+
+    original_lease_expiry = job.lease_expires_at
+
+    assert original_lease_expiry == second_claim_time + lease_duration
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    original_message_ids = {message.id for message in messages}
+
+    assert len(original_message_ids) == 2
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.id == item_id)
+    item = db_session.scalars(stmt).one()
+
+    assert item.status == RepositoryStatus.PENDING
+    assert job.progress_completed == 0
+
+    analysis_result = RepositoryAnalysisResult(
+        owner=item.owner,
+        repository=item.repository_name,
+        stars=100,
+        forks=20,
+        open_issues=5,
+    )
+
+    completed_at = second_claim_time + timedelta(minutes=1)
+
+    saved = save_item_result_and_update_progress(
+        db=db_session,
+        job_id=job_id,
+        item_id=item_id,
+        execution_token=token_a,
+        analysis_result=analysis_result,
+        completed_at=completed_at,
+    )
+
+    assert saved is False
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.id == item_id)
+    item = db_session.scalars(stmt).one()
+
+    stmt = (
+        select(JobAttempt)
+        .where(JobAttempt.job_id == job_id)
+        .order_by(JobAttempt.attempt_number.asc())
+    )
+    attempts = db_session.scalars(stmt).all()
+
+    assert len(attempts) == 2
+
+    attempt_a, attempt_b = attempts
+
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.lease_expires_at == original_lease_expiry
+    assert job.attempt_count == 2
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+
+    assert item.status == RepositoryStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.stars is None
+    assert item.forks is None
+    assert item.open_issues is None
+    assert item.completed_at is None
+    assert item.error_type is None
+    assert item.error_message is None
+
+    assert attempt_a.attempt_number == 1
+    assert attempt_a.execution_token == token_a
+    assert attempt_a.status == JobAttemptStatus.FAILED
+    assert attempt_a.error_type == "WORKER_LOST"
+    assert attempt_a.retryable is True
+    assert attempt_a.finished_at == recovery_time
+
+    assert attempt_b.attempt_number == 2
+    assert attempt_b.execution_token == token_b
+    assert attempt_b.status == JobAttemptStatus.RUNNING
+    assert attempt_b.error_type is None
+    assert attempt_b.error_message is None
+    assert attempt_b.finished_at is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    message_ids = {message.id for message in messages}
+
+    assert message_ids == original_message_ids
+
+
+def test_recovered_job_rejects_stale_item_failure(db_session, claimed_job_factory):
+    claim_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+    recovery_time = claim_time + timedelta(minutes=11)
+    lease_duration = timedelta(minutes=10)
+
+    _, _, claimed_job, items = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="test-key-123",
+    )
+
+    job_id = claimed_job.id
+    item_id = items[0].id
+    token_a = claimed_job.execution_token
+
+    assert token_a is not None
+
+    recovered = recover_expired_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=token_a,
+        recovery_time=recovery_time,
+    )
+
+    assert recovered is True
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.RETRYING
+    assert job.execution_token is None
+    assert job.next_attempt_at is not None
+
+    second_claim_time = job.next_attempt_at
+
+    second_claim = claim_job_for_execution(
+        db=db_session,
+        job_id=job_id,
+        claim_time=second_claim_time,
+        lease_duration=lease_duration,
+    )
+
+    assert second_claim is not None
+
+    token_b = second_claim.execution_token
+
+    assert token_b is not None
+    assert token_b != token_a
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.attempt_count == 2
+
+    original_lease_expiry = job.lease_expires_at
+
+    assert original_lease_expiry == second_claim_time + lease_duration
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    original_message_ids = {message.id for message in messages}
+
+    assert len(original_message_ids) == 2
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.id == item_id)
+    item = db_session.scalars(stmt).one()
+
+    assert item.status == RepositoryStatus.PENDING
+    assert job.progress_completed == 0
+
+    failure = RepositoryAnalysisFailure(
+        error_type="GitHubUnavailableError",
+        error_message="GitHub is temporarily unavailable",
+        attempt_count=3,
+    )
+
+    completed_at = second_claim_time + timedelta(minutes=1)
+
+    saved = save_item_failure_and_update_progress(
+        db=db_session,
+        job_id=job_id,
+        item_id=item_id,
+        execution_token=token_a,
+        failure=failure,
+        completed_at=completed_at,
+    )
+
+    assert saved is False
+
+    db_session.expire_all()
+
+    stmt = select(Job).where(Job.id == job_id)
+    job = db_session.scalars(stmt).one()
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.id == item_id)
+    item = db_session.scalars(stmt).one()
+
+    stmt = (
+        select(JobAttempt)
+        .where(JobAttempt.job_id == job_id)
+        .order_by(JobAttempt.attempt_number.asc())
+    )
+    attempts = db_session.scalars(stmt).all()
+
+    assert len(attempts) == 2
+
+    attempt_a, attempt_b = attempts
+
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.lease_expires_at == original_lease_expiry
+    assert job.attempt_count == 2
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+
+    assert item.status == RepositoryStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.stars is None
+    assert item.forks is None
+    assert item.open_issues is None
+    assert item.completed_at is None
+    assert item.error_type is None
+    assert item.error_message is None
+
+    assert attempt_a.attempt_number == 1
+    assert attempt_a.execution_token == token_a
+    assert attempt_a.status == JobAttemptStatus.FAILED
+    assert attempt_a.error_type == "WORKER_LOST"
+    assert attempt_a.retryable is True
+    assert attempt_a.finished_at == recovery_time
+
+    assert attempt_b.attempt_number == 2
+    assert attempt_b.execution_token == token_b
+    assert attempt_b.status == JobAttemptStatus.RUNNING
+    assert attempt_b.error_type is None
+    assert attempt_b.error_message is None
+    assert attempt_b.finished_at is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    message_ids = {message.id for message in messages}
+
+    assert message_ids == original_message_ids
+
+
+def test_recovered_job_rejects_stale_completion(db_session, claimed_job_factory):
+    claim_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+    recovery_time = claim_time + timedelta(minutes=11)
+    lease_duration = timedelta(minutes=10)
+
+    _, _, claimed_job, items = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="stale-completion",
+    )
+
+    job_id = claimed_job.id
+    item_id = items[0].id
+    token_a = claimed_job.execution_token
+
+    assert token_a is not None
+
+    recovered = recover_expired_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=token_a,
+        recovery_time=recovery_time,
+    )
+
+    assert recovered is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.next_attempt_at is not None
+
+    second_claim_time = job.next_attempt_at
+
+    second_claim = claim_job_for_execution(
+        db=db_session,
+        job_id=job_id,
+        claim_time=second_claim_time,
+        lease_duration=lease_duration,
+    )
+
+    assert second_claim is not None
+    assert second_claim.execution_token is not None
+
+    token_b = second_claim.execution_token
+    original_lease_expiry = second_claim.lease_expires_at
+
+    assert token_b is not None
+    assert token_b != token_a
+
+    item_completed_at = second_claim_time + timedelta(minutes=1)
+
+    save = save_item_result_and_update_progress(
+        db=db_session,
+        job_id=job_id,
+        item_id=item_id,
+        execution_token=token_b,
+        analysis_result=RepositoryAnalysisResult(
+            owner="fastapi",
+            repository="fastapi",
+            stars=100,
+            forks=20,
+            open_issues=5,
+        ),
+        completed_at=item_completed_at,
+        attempt_count=1,
+    )
+
+    assert save is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+    item = db_session.get(RepositoryAnalysisItem, item_id)
+
+    assert job is not None
+    assert item is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.progress_completed == job.progress_total == 1
+    assert item.status == RepositoryStatus.SUCCEEDED
+
+    original_summary = job.result_summary
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    original_message_ids = {message.id for message in messages}
+    assert len(original_message_ids) == 2
+
+    completed = complete_claimed_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=token_a,
+        completed_at=second_claim_time + timedelta(minutes=2),
+    )
+
+    assert completed is False
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+    item = db_session.get(RepositoryAnalysisItem, item_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.lease_expires_at == original_lease_expiry
+    assert job.attempt_count == 2
+    assert job.progress_completed == job.progress_total == 1
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+    assert job.result_summary == original_summary
+
+    assert item is not None
+    assert item.status == RepositoryStatus.SUCCEEDED
+    assert item.stars == 100
+    assert item.forks == 20
+    assert item.open_issues == 5
+    assert item.completed_at == item_completed_at
+    assert item.attempt_count == 1
+
+    stmt = (
+        select(JobAttempt)
+        .where(JobAttempt.job_id == job_id)
+        .order_by(JobAttempt.attempt_number)
+    )
+
+    attempts = db_session.scalars(stmt).all()
+
+    assert len(attempts) == 2
+    attempt_a, attempt_b = attempts
+
+    assert attempt_a.execution_token == token_a
+    assert attempt_a.status == JobAttemptStatus.FAILED
+    assert attempt_a.error_type == "WORKER_LOST"
+    assert attempt_a.finished_at == recovery_time
+
+    assert attempt_b.execution_token == token_b
+    assert attempt_b.status == JobAttemptStatus.RUNNING
+    assert attempt_b.finished_at is None
+    assert attempt_b.error_type is None
+    assert attempt_b.error_message is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert {message.id for message in messages} == original_message_ids
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param("retry", id="schedule-retry"),
+        pytest.param("fail", id="fail-job"),
+    ],
+)
+def test_recovered_job_rejects_stale_error_handling(
+    db_session, claimed_job_factory, operation
+):
+    claim_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+    recovery_time = claim_time + timedelta(minutes=11)
+    lease_duration = timedelta(minutes=10)
+
+    _, _, claimed_job, items = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="stale-error-handling",
+    )
+
+    job_id = claimed_job.id
+    item_id = items[0].id
+    token_a = claimed_job.execution_token
+
+    assert token_a is not None
+
+    recovered = recover_expired_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=token_a,
+        recovery_time=recovery_time,
+    )
+
+    assert recovered is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RETRYING
+    assert job.next_attempt_at is not None
+
+    second_claim_time = job.next_attempt_at
+
+    second_claim = claim_job_for_execution(
+        db=db_session,
+        job_id=job_id,
+        claim_time=second_claim_time,
+        lease_duration=lease_duration,
+    )
+
+    assert second_claim is not None
+    assert second_claim.execution_token is not None
+
+    token_b = second_claim.execution_token
+    original_lease_expiry = second_claim.lease_expires_at
+
+    assert token_b != token_a
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.attempt_count == 2
+    assert job.attempt_count < job.max_attempts
+    assert job.progress_completed == 0
+
+    original_summary = job.result_summary
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    original_message_ids = {message.id for message in messages}
+
+    assert len(original_message_ids) == 2
+
+    failed_at = second_claim_time + timedelta(minutes=1)
+
+    if operation == "retry":
+        handled = schedule_claimed_job_retry(
+            db=db_session,
+            job_id=job_id,
+            execution_token=token_a,
+            error_type="TimeoutError",
+            error_message="Database connection timed out",
+            failed_at=failed_at,
+        )
+    else:
+        handled = fail_claimed_job(
+            db=db_session,
+            job_id=job_id,
+            execution_token=token_a,
+            error_type="RuntimeError",
+            error_message="Unexpected execution error",
+            retryable=False,
+            failed_at=failed_at,
+        )
+
+    assert handled is False
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+    item = db_session.get(RepositoryAnalysisItem, item_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.lease_expires_at == original_lease_expiry
+    assert job.attempt_count == 2
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+    assert job.result_summary == original_summary
+
+    assert item is not None
+    assert item.status == RepositoryStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.stars is None
+    assert item.forks is None
+    assert item.open_issues is None
+    assert item.completed_at is None
+    assert item.error_type is None
+    assert item.error_message is None
+
+    stmt = (
+        select(JobAttempt)
+        .where(JobAttempt.job_id == job_id)
+        .order_by(JobAttempt.attempt_number)
+    )
+    attempts = db_session.scalars(stmt).all()
+
+    assert len(attempts) == 2
+
+    attempt_a, attempt_b = attempts
+
+    assert attempt_a.execution_token == token_a
+    assert attempt_a.status == JobAttemptStatus.FAILED
+    assert attempt_a.error_type == "WORKER_LOST"
+    assert attempt_a.error_message == "Worker lease expired"
+    assert attempt_a.retryable is True
+    assert attempt_a.finished_at == recovery_time
+
+    assert attempt_b.execution_token == token_b
+    assert attempt_b.status == JobAttemptStatus.RUNNING
+    assert attempt_b.finished_at is None
+    assert attempt_b.error_type is None
+    assert attempt_b.error_message is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert {message.id for message in messages} == original_message_ids
+
+
+def test_recovered_job_rejects_stale_lease_renewal(db_session, claimed_job_factory):
+    claim_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+    recovery_time = claim_time + timedelta(minutes=11)
+    lease_duration = timedelta(minutes=10)
+
+    _, _, claimed_job, items = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="stale-lease-renewal",
+    )
+
+    job_id = claimed_job.id
+    item_id = items[0].id
+    token_a = claimed_job.execution_token
+
+    assert token_a is not None
+
+    recovered = recover_expired_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=token_a,
+        recovery_time=recovery_time,
+    )
+
+    assert recovered is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RETRYING
+    assert job.next_attempt_at is not None
+
+    second_claim_time = job.next_attempt_at
+
+    second_claim = claim_job_for_execution(
+        db=db_session,
+        job_id=job_id,
+        claim_time=second_claim_time,
+        lease_duration=lease_duration,
+    )
+
+    assert second_claim is not None
+    assert second_claim.execution_token is not None
+    assert second_claim.lease_expires_at is not None
+
+    token_b = second_claim.execution_token
+    original_lease_expiry = second_claim.lease_expires_at
+
+    assert token_b != token_a
+    assert original_lease_expiry == second_claim_time + lease_duration
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.attempt_count == 2
+    assert job.progress_completed == 0
+
+    original_summary = job.result_summary
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    original_message_ids = {message.id for message in messages}
+
+    assert len(original_message_ids) == 2
+
+    current_time = second_claim_time + timedelta(minutes=1)
+    new_lease_expiry = current_time + lease_duration
+
+    assert current_time < original_lease_expiry
+    assert new_lease_expiry > original_lease_expiry
+
+    renewed = renew_job_lease(
+        db=db_session,
+        job_id=job_id,
+        execution_token=token_a,
+        current_time=current_time,
+        lease_expires_at=new_lease_expiry,
+    )
+
+    assert renewed is False
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+    item = db_session.get(RepositoryAnalysisItem, item_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.lease_expires_at == original_lease_expiry
+    assert job.attempt_count == 2
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+    assert job.result_summary == original_summary
+
+    assert item is not None
+    assert item.status == RepositoryStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.stars is None
+    assert item.forks is None
+    assert item.open_issues is None
+    assert item.completed_at is None
+    assert item.error_type is None
+    assert item.error_message is None
+
+    stmt = (
+        select(JobAttempt)
+        .where(JobAttempt.job_id == job_id)
+        .order_by(JobAttempt.attempt_number)
+    )
+    attempts = db_session.scalars(stmt).all()
+
+    assert len(attempts) == 2
+
+    attempt_a, attempt_b = attempts
+
+    assert attempt_a.execution_token == token_a
+    assert attempt_a.status == JobAttemptStatus.FAILED
+    assert attempt_a.error_type == "WORKER_LOST"
+    assert attempt_a.error_message == "Worker lease expired"
+    assert attempt_a.retryable is True
+    assert attempt_a.finished_at == recovery_time
+
+    assert attempt_b.execution_token == token_b
+    assert attempt_b.status == JobAttemptStatus.RUNNING
+    assert attempt_b.finished_at is None
+    assert attempt_b.error_type is None
+    assert attempt_b.error_message is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert {message.id for message in messages} == original_message_ids
+
+
+def test_recovered_job_completes_with_new_owner(db_session, claimed_job_factory):
+    claim_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+    recovery_time = claim_time + timedelta(minutes=11)
+    lease_duration = timedelta(minutes=10)
+
+    _, _, claimed_job, items = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="recovered-job-completion",
+    )
+
+    job_id = claimed_job.id
+    item_id = items[0].id
+    token_a = claimed_job.execution_token
+
+    assert token_a is not None
+
+    recovered = recover_expired_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=token_a,
+        recovery_time=recovery_time,
+    )
+
+    assert recovered is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RETRYING
+    assert job.next_attempt_at is not None
+
+    second_claim_time = job.next_attempt_at
+
+    second_claim = claim_job_for_execution(
+        db=db_session,
+        job_id=job_id,
+        claim_time=second_claim_time,
+        lease_duration=lease_duration,
+    )
+
+    assert second_claim is not None
+    assert second_claim.execution_token is not None
+
+    token_b = second_claim.execution_token
+
+    assert token_b != token_a
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+    item = db_session.get(RepositoryAnalysisItem, item_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.attempt_count == 2
+    assert job.progress_completed == 0
+
+    assert item is not None
+    assert item.status == RepositoryStatus.PENDING
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    original_message_ids = {message.id for message in messages}
+
+    assert len(original_message_ids) == 2
+
+    item_completed_at = second_claim_time + timedelta(minutes=1)
+    job_completed_at = second_claim_time + timedelta(minutes=2)
+
+    saved = save_item_result_and_update_progress(
+        db=db_session,
+        job_id=job_id,
+        item_id=item_id,
+        execution_token=token_b,
+        analysis_result=RepositoryAnalysisResult(
+            owner="fastapi",
+            repository="fastapi",
+            stars=100,
+            forks=20,
+            open_issues=5,
+        ),
+        completed_at=item_completed_at,
+        attempt_count=1,
+    )
+
+    assert saved is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+    item = db_session.get(RepositoryAnalysisItem, item_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == token_b
+    assert job.progress_completed == job.progress_total == 1
+
+    assert item is not None
+    assert item.status == RepositoryStatus.SUCCEEDED
+
+    completed = complete_claimed_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=token_b,
+        completed_at=job_completed_at,
+    )
+
+    assert completed is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+    item = db_session.get(RepositoryAnalysisItem, item_id)
+
+    assert job is not None
+    assert job.status == JobStatus.COMPLETED
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.attempt_count == 2
+    assert job.progress_completed == job.progress_total == 1
+    assert job.finished_at == job_completed_at
+    assert job.next_attempt_at is None
+
+    assert item is not None
+    assert item.status == RepositoryStatus.SUCCEEDED
+    assert item.attempt_count == 1
+    assert item.stars == 100
+    assert item.forks == 20
+    assert item.open_issues == 5
+    assert item.completed_at == item_completed_at
+    assert item.error_type is None
+    assert item.error_message is None
+
+    stmt = (
+        select(JobAttempt)
+        .where(JobAttempt.job_id == job_id)
+        .order_by(JobAttempt.attempt_number)
+    )
+    attempts = db_session.scalars(stmt).all()
+
+    assert len(attempts) == 2
+
+    attempt_a, attempt_b = attempts
+
+    assert attempt_a.attempt_number == 1
+    assert attempt_a.execution_token == token_a
+    assert attempt_a.status == JobAttemptStatus.FAILED
+    assert attempt_a.error_type == "WORKER_LOST"
+    assert attempt_a.error_message == "Worker lease expired"
+    assert attempt_a.retryable is True
+    assert attempt_a.finished_at == recovery_time
+
+    assert attempt_b.attempt_number == 2
+    assert attempt_b.execution_token == token_b
+    assert attempt_b.status == JobAttemptStatus.SUCCEEDED
+    assert attempt_b.error_type is None
+    assert attempt_b.error_message is None
+    assert attempt_b.finished_at == job_completed_at
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert {message.id for message in messages} == original_message_ids
