@@ -1,11 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.domain.enums import JobStatus
-from app.models import Job
+from app.domain.enums import JobStatus, OutboxEventType
+from app.models import Job, OutboxMessage
 from app.services.job_execution_service import (
     fail_claimed_job,
     schedule_claimed_job_retry,
@@ -125,3 +125,83 @@ def recover_expired_jobs_batch(
             db.close()
 
     return recovered_count
+
+
+def redispatch_stale_queued_job(
+    db: Session,
+    job_id: UUID,
+    current_time: datetime,
+    stale_threshold: timedelta,
+) -> bool:
+
+    if current_time.tzinfo is None or current_time.utcoffset() is None:
+        raise ValueError("current_time must be timezone-aware")
+    if stale_threshold <= timedelta(0):
+        raise ValueError("stale_threshold must be greater than 0")
+
+    try:
+        stmt = (
+            select(Job)
+            .where(Job.id == job_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        job = db.scalars(stmt).one_or_none()
+
+        if job is None:
+            db.rollback()
+            return False
+        if job.status != JobStatus.QUEUED:
+            db.rollback()
+            return False
+
+        stmt = (
+            select(OutboxMessage)
+            .where(
+                OutboxMessage.job_id == job_id,
+                OutboxMessage.event_type == OutboxEventType.PROCESS_JOB,
+                OutboxMessage.published_at.is_(None),
+            )
+            .limit(1)
+        )
+
+        unpublished_message = db.scalars(stmt).one_or_none()
+
+        if unpublished_message is not None:
+            db.rollback()
+            return False
+
+        stmt = select(func.max(OutboxMessage.published_at)).where(
+            OutboxMessage.job_id == job_id,
+            OutboxMessage.event_type == OutboxEventType.PROCESS_JOB,
+        )
+
+        latest_published_at = db.scalar(stmt)
+
+        if latest_published_at is not None:
+            reference_time = latest_published_at
+        else:
+            reference_time = job.queued_at
+
+        if reference_time is None:
+            db.rollback()
+            return False
+
+        if current_time - reference_time < stale_threshold:
+            db.rollback()
+            return False
+
+        message = OutboxMessage(
+            job_id=job_id,
+            event_type=OutboxEventType.PROCESS_JOB,
+            available_at=current_time,
+        )
+
+        db.add(message)
+        db.commit()
+
+        return True
+    except Exception:
+        db.rollback()
+        raise

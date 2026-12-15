@@ -30,6 +30,7 @@ from app.services.job_execution_service import (
 from app.services.job_recovery_service import (
     recover_expired_job,
     recover_expired_jobs_batch,
+    redispatch_stale_queued_job,
 )
 from app.services.job_service import claim_job_for_execution, submit_job
 
@@ -2453,3 +2454,823 @@ def test_recovered_job_completes_with_new_owner(db_session, claimed_job_factory)
     messages = db_session.scalars(stmt).all()
 
     assert {message.id for message in messages} == original_message_ids
+
+
+def test_redispatch_stale_queued_job_creates_new_dispatch(
+    db_session, authenticated_user_factory
+):
+    current_time = datetime(2026, 12, 15, 14, 30, tzinfo=UTC)
+    stale_threshold = timedelta(minutes=5)
+    queued_at = current_time - timedelta(minutes=10)
+    published_at = current_time - timedelta(minutes=6)
+
+    user, _ = authenticated_user_factory("user@example.com", "password123")
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=["FastApi/FastApi"],
+        ),
+    )
+
+    job = submit_job(
+        db=db_session,
+        user_id=user.id,
+        request=request,
+        idempotency_key="stale-queued",
+    )
+
+    job_id = job.id
+    original_created_at = job.created_at
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message = db_session.scalars(stmt).one()
+
+    original_message_id = original_message.id
+
+    job.queued_at = queued_at
+    original_message.available_at = queued_at
+    original_message.published_at = published_at
+    db_session.commit()
+
+    redispatched = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time,
+        stale_threshold=stale_threshold,
+    )
+
+    assert redispatched is True
+
+    db_session.expire_all()
+
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.QUEUED
+    assert job.created_at == original_created_at
+    assert job.queued_at == queued_at
+    assert job.attempt_count == 0
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.started_at is None
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == 2
+
+    original_message = next(
+        message for message in messages if message.id == original_message_id
+    )
+    new_message = next(
+        message for message in messages if message.id != original_message_id
+    )
+
+    assert original_message.available_at == queued_at
+    assert original_message.published_at == published_at
+
+    assert new_message.event_type == OutboxEventType.PROCESS_JOB
+    assert new_message.available_at == current_time
+    assert new_message.published_at is None
+    assert new_message.publish_attempts == 0
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempts = db_session.scalars(stmt).all()
+
+    assert attempts == []
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.job_id == job_id)
+    item = db_session.scalars(stmt).one()
+
+    assert item.status == RepositoryStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.completed_at is None
+
+
+def test_redispatch_stale_queued_job_rejects_recent_publication(
+    db_session, authenticated_user_factory
+):
+    current_time = datetime(2026, 12, 15, 14, 30, tzinfo=UTC)
+    stale_threshold = timedelta(minutes=5)
+    queued_at = current_time - timedelta(minutes=20)
+    published_at = current_time - timedelta(minutes=2)
+
+    user, _ = authenticated_user_factory("user@example.com", "password123")
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=["FastApi/FastApi"],
+        ),
+    )
+
+    job = submit_job(
+        db=db_session,
+        user_id=user.id,
+        request=request,
+        idempotency_key="recent-publication",
+    )
+
+    job_id = job.id
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message = db_session.scalars(stmt).one()
+
+    original_message_id = original_message.id
+
+    job.queued_at = queued_at
+    original_message.available_at = queued_at
+    original_message.published_at = published_at
+    db_session.commit()
+
+    redispatched = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time,
+        stale_threshold=stale_threshold,
+    )
+
+    assert redispatched is False
+
+    db_session.expire_all()
+
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.QUEUED
+    assert job.queued_at == queued_at
+    assert job.attempt_count == 0
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.started_at is None
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == 1
+
+    message = messages[0]
+
+    assert message.id == original_message_id
+    assert message.available_at == queued_at
+    assert message.published_at == published_at
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempts = db_session.scalars(stmt).all()
+
+    assert attempts == []
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.job_id == job_id)
+    item = db_session.scalars(stmt).one()
+
+    assert item.status == RepositoryStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.completed_at is None
+
+
+def test_redispatch_stale_queued_job_accepts_exact_threshold(
+    db_session, authenticated_user_factory
+):
+    current_time = datetime(2026, 12, 15, 14, 30, tzinfo=UTC)
+    stale_threshold = timedelta(minutes=5)
+    published_at = current_time - stale_threshold
+    queued_at = current_time - timedelta(minutes=10)
+
+    user, _ = authenticated_user_factory("user@example.com", "password123")
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=["FastApi/FastApi"],
+        ),
+    )
+
+    job = submit_job(
+        db=db_session,
+        user_id=user.id,
+        request=request,
+        idempotency_key="exact-threshold",
+    )
+
+    job_id = job.id
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message = db_session.scalars(stmt).one()
+
+    original_message_id = original_message.id
+
+    job.queued_at = queued_at
+    original_message.available_at = queued_at
+    original_message.published_at = published_at
+    db_session.commit()
+
+    redispatched = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time,
+        stale_threshold=stale_threshold,
+    )
+
+    assert redispatched is True
+
+    db_session.expire_all()
+
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.QUEUED
+    assert job.queued_at == queued_at
+    assert job.attempt_count == 0
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.started_at is None
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == 2
+
+    original_message = next(
+        message for message in messages if message.id == original_message_id
+    )
+    new_message = next(
+        message for message in messages if message.id != original_message_id
+    )
+
+    assert original_message.available_at == queued_at
+    assert original_message.published_at == published_at
+
+    assert new_message.event_type == OutboxEventType.PROCESS_JOB
+    assert new_message.available_at == current_time
+    assert new_message.published_at is None
+    assert new_message.publish_attempts == 0
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempts = db_session.scalars(stmt).all()
+
+    assert attempts == []
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.job_id == job_id)
+    item = db_session.scalars(stmt).one()
+
+    assert item.status == RepositoryStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.completed_at is None
+
+
+@pytest.mark.parametrize(
+    "available_offset",
+    [
+        pytest.param(timedelta(minutes=-10), id="due-message"),
+        pytest.param(timedelta(minutes=10), id="future-message"),
+    ],
+)
+def test_redispatch_stale_queued_job_rejects_unpublished_message(
+    db_session, authenticated_user_factory, available_offset
+):
+    current_time = datetime(2026, 12, 15, 14, 30, tzinfo=UTC)
+    stale_threshold = timedelta(minutes=5)
+    queued_at = current_time - timedelta(minutes=20)
+    published_at = current_time - timedelta(minutes=10)
+    pending_available_at = current_time + available_offset
+
+    user, _ = authenticated_user_factory("user@example.com", "password123")
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=["FastApi/FastApi"],
+        ),
+    )
+
+    job = submit_job(
+        db=db_session,
+        user_id=user.id,
+        request=request,
+        idempotency_key="unpublished-message",
+    )
+
+    job_id = job.id
+    job.queued_at = queued_at
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message = db_session.scalars(stmt).one()
+
+    original_message.available_at = queued_at
+    original_message.published_at = published_at
+
+    pending_message = OutboxMessage(
+        job_id=job_id,
+        event_type=OutboxEventType.PROCESS_JOB,
+        available_at=pending_available_at,
+    )
+
+    db_session.add(pending_message)
+    db_session.commit()
+
+    original_message_id = original_message.id
+    pending_message_id = pending_message.id
+    original_message_ids = {original_message_id, pending_message_id}
+
+    redispatched = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time,
+        stale_threshold=stale_threshold,
+    )
+
+    assert redispatched is False
+
+    db_session.expire_all()
+
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.QUEUED
+    assert job.queued_at == queued_at
+    assert job.attempt_count == 0
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.started_at is None
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert {message.id for message in messages} == original_message_ids
+
+    messages_by_id = {message.id: message for message in messages}
+
+    assert messages_by_id[original_message_id].published_at == published_at
+    assert messages_by_id[pending_message_id].published_at is None
+    assert messages_by_id[pending_message_id].available_at == pending_available_at
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempts = db_session.scalars(stmt).all()
+
+    assert attempts == []
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.job_id == job_id)
+    item = db_session.scalars(stmt).one()
+
+    assert item.status == RepositoryStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.completed_at is None
+
+
+def test_redispatch_stale_queued_job_does_not_dispatch_twice(
+    db_session, authenticated_user_factory
+):
+    current_time = datetime(2026, 12, 15, 14, 30, tzinfo=UTC)
+    stale_threshold = timedelta(minutes=5)
+    queued_at = current_time - timedelta(minutes=20)
+    published_at = current_time - timedelta(minutes=10)
+
+    user, _ = authenticated_user_factory("user@example.com", "password123")
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=["FastApi/FastApi"],
+        ),
+    )
+
+    job = submit_job(
+        db=db_session,
+        user_id=user.id,
+        request=request,
+        idempotency_key="repeated-redispatch",
+    )
+
+    job_id = job.id
+    job.queued_at = queued_at
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message = db_session.scalars(stmt).one()
+
+    original_message.available_at = queued_at
+    original_message.published_at = published_at
+    db_session.commit()
+
+    original_message_id = original_message.id
+
+    first_result = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time,
+        stale_threshold=stale_threshold,
+    )
+
+    assert first_result is True
+
+    db_session.expire_all()
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == 2
+
+    message_ids_after_first = {message.id for message in messages}
+
+    new_message = next(
+        message for message in messages if message.id != original_message_id
+    )
+    new_message_id = new_message.id
+
+    assert new_message.published_at is None
+    assert new_message.available_at == current_time
+
+    second_result = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time + timedelta(minutes=10),
+        stale_threshold=stale_threshold,
+    )
+
+    assert second_result is False
+
+    db_session.expire_all()
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert {message.id for message in messages} == message_ids_after_first
+
+    messages_by_id = {message.id: message for message in messages}
+
+    assert messages_by_id[original_message_id].published_at == published_at
+    assert messages_by_id[new_message_id].published_at is None
+    assert messages_by_id[new_message_id].available_at == current_time
+
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.QUEUED
+    assert job.queued_at == queued_at
+    assert job.attempt_count == 0
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.started_at is None
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempts = db_session.scalars(stmt).all()
+
+    assert attempts == []
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param(JobStatus.RUNNING, id="running"),
+        pytest.param(JobStatus.RETRYING, id="retrying"),
+        pytest.param(JobStatus.COMPLETED, id="completed"),
+        pytest.param(JobStatus.FAILED, id="failed"),
+    ],
+)
+def test_redispatch_stale_queued_job_rejects_non_queued_job(
+    db_session, authenticated_user_factory, status
+):
+    current_time = datetime(2026, 12, 15, 14, 30, tzinfo=UTC)
+    stale_threshold = timedelta(minutes=5)
+    queued_at = current_time - timedelta(minutes=20)
+    published_at = current_time - timedelta(minutes=10)
+
+    user, _ = authenticated_user_factory("user@example.com", "password123")
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=["FastApi/FastApi"],
+        ),
+    )
+
+    job = submit_job(
+        db=db_session,
+        user_id=user.id,
+        request=request,
+        idempotency_key="non-queued-redispatch",
+    )
+
+    job_id = job.id
+    job.status = status
+    job.queued_at = queued_at
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message = db_session.scalars(stmt).one()
+
+    original_message.available_at = queued_at
+    original_message.published_at = published_at
+    db_session.commit()
+
+    original_message_id = original_message.id
+
+    redispatched = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time,
+        stale_threshold=stale_threshold,
+    )
+
+    assert redispatched is False
+
+    db_session.expire_all()
+
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == status
+    assert job.queued_at == queued_at
+    assert job.attempt_count == 0
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.started_at is None
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == 1
+    assert messages[0].id == original_message_id
+    assert messages[0].available_at == queued_at
+    assert messages[0].published_at == published_at
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempts = db_session.scalars(stmt).all()
+
+    assert attempts == []
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.job_id == job_id)
+    item = db_session.scalars(stmt).one()
+
+    assert item.status == RepositoryStatus.PENDING
+    assert item.attempt_count == 0
+    assert item.completed_at is None
+
+
+def test_redispatch_stale_queued_job_rejects_missing_job(db_session):
+    job_id = uuid.uuid4()
+    current_time = datetime(2026, 12, 15, 14, 30, tzinfo=UTC)
+
+    redispatched = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time,
+        stale_threshold=timedelta(minutes=5),
+    )
+
+    assert redispatched is False
+
+    db_session.expire_all()
+
+    assert db_session.get(Job, job_id) is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert messages == []
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempts = db_session.scalars(stmt).all()
+
+    assert attempts == []
+
+    stmt = select(RepositoryAnalysisItem).where(RepositoryAnalysisItem.job_id == job_id)
+    items = db_session.scalars(stmt).all()
+
+    assert items == []
+
+
+@pytest.mark.parametrize(
+    ("current_time", "stale_threshold", "expected_error"),
+    [
+        pytest.param(
+            datetime(2026, 12, 15, 14, 30),
+            timedelta(minutes=5),
+            "current_time must be timezone-aware",
+            id="naive-current-time",
+        ),
+        pytest.param(
+            datetime(2026, 12, 15, 14, 30, tzinfo=UTC),
+            timedelta(0),
+            "stale_threshold must be greater than 0",
+            id="zero-threshold",
+        ),
+        pytest.param(
+            datetime(2026, 12, 15, 14, 30, tzinfo=UTC),
+            timedelta(minutes=-1),
+            "stale_threshold must be greater than 0",
+            id="negative-threshold",
+        ),
+    ],
+)
+def test_redispatch_stale_queued_job_rejects_invalid_arguments(
+    db_session,
+    authenticated_user_factory,
+    current_time,
+    stale_threshold,
+    expected_error,
+):
+    setup_time = datetime(2026, 12, 15, 14, 30, tzinfo=UTC)
+    queued_at = setup_time - timedelta(minutes=20)
+    published_at = setup_time - timedelta(minutes=10)
+
+    user, _ = authenticated_user_factory("user@example.com", "password123")
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=["FastApi/FastApi"],
+        ),
+    )
+
+    job = submit_job(
+        db=db_session,
+        user_id=user.id,
+        request=request,
+        idempotency_key="invalid-redispatch",
+    )
+
+    job_id = job.id
+    job.queued_at = queued_at
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    message = db_session.scalars(stmt).one()
+
+    message.available_at = queued_at
+    message.published_at = published_at
+    db_session.commit()
+
+    original_message_id = message.id
+
+    with pytest.raises(ValueError, match=expected_error):
+        redispatch_stale_queued_job(
+            db=db_session,
+            job_id=job_id,
+            current_time=current_time,
+            stale_threshold=stale_threshold,
+        )
+
+    db_session.expire_all()
+
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.QUEUED
+    assert job.queued_at == queued_at
+    assert job.attempt_count == 0
+    assert job.progress_completed == 0
+    assert job.progress_total == 1
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.next_attempt_at is None
+    assert job.started_at is None
+    assert job.finished_at is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == 1
+    assert messages[0].id == original_message_id
+    assert messages[0].available_at == queued_at
+    assert messages[0].published_at == published_at
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempts = db_session.scalars(stmt).all()
+
+    assert attempts == []
+
+
+def test_concurrent_redispatch_creates_only_one_message(test_session_factory):
+    current_time = datetime(2026, 12, 15, 14, 30, tzinfo=UTC)
+    stale_threshold = timedelta(minutes=5)
+    queued_at = current_time - timedelta(minutes=20)
+    published_at = current_time - timedelta(minutes=10)
+
+    with test_session_factory() as db:
+        user = create_user(
+            db=db,
+            email="concurrent-redispatch@example.com",
+            hashed_password="unused-test-password",
+        )
+
+        request = CreateJobRequest(
+            type="repository_batch_analysis",
+            input=RepositoryBatchAnalysisInput(
+                repositories=["FastApi/FastApi"],
+            ),
+        )
+
+        job = submit_job(
+            db=db,
+            user_id=user.id,
+            request=request,
+            idempotency_key="concurrent-redispatch",
+        )
+
+        job_id = job.id
+        job.queued_at = queued_at
+
+        stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+        original_message = db.scalars(stmt).one()
+
+        original_message.available_at = queued_at
+        original_message.published_at = published_at
+        db.commit()
+
+        original_message_id = original_message.id
+
+    barrier = Barrier(2)
+
+    def attempt_redispatch():
+        with test_session_factory() as db:
+            db.connection().exec_driver_sql("SET LOCAL lock_timeout = '5s'")
+            barrier.wait(timeout=5)
+
+            return redispatch_stale_queued_job(
+                db=db,
+                job_id=job_id,
+                current_time=current_time,
+                stale_threshold=stale_threshold,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(attempt_redispatch),
+            executor.submit(attempt_redispatch),
+        ]
+
+        results = [future.result(timeout=15) for future in futures]
+
+    assert sorted(results) == [False, True]
+
+    with test_session_factory() as db:
+        job = db.get(Job, job_id)
+
+        assert job is not None
+        assert job.status == JobStatus.QUEUED
+        assert job.queued_at == queued_at
+        assert job.attempt_count == 0
+        assert job.progress_completed == 0
+        assert job.progress_total == 1
+        assert job.execution_token is None
+        assert job.lease_expires_at is None
+        assert job.next_attempt_at is None
+        assert job.started_at is None
+        assert job.finished_at is None
+
+        stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+        messages = db.scalars(stmt).all()
+
+        assert len(messages) == 2
+
+        original_message = next(
+            message for message in messages if message.id == original_message_id
+        )
+        new_message = next(
+            message for message in messages if message.id != original_message_id
+        )
+
+        assert original_message.available_at == queued_at
+        assert original_message.published_at == published_at
+
+        assert new_message.event_type == OutboxEventType.PROCESS_JOB
+        assert new_message.available_at == current_time
+        assert new_message.published_at is None
+        assert new_message.publish_attempts == 0
+
+        stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+        attempts = db.scalars(stmt).all()
+
+        assert attempts == []
+
+        stmt = select(RepositoryAnalysisItem).where(
+            RepositoryAnalysisItem.job_id == job_id
+        )
+        item = db.scalars(stmt).one()
+
+        assert item.status == RepositoryStatus.PENDING
+        assert item.attempt_count == 0
+        assert item.completed_at is None
