@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, not_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.domain.enums import JobStatus, OutboxEventType
@@ -205,3 +205,87 @@ def redispatch_stale_queued_job(
     except Exception:
         db.rollback()
         raise
+
+
+def redispatch_stale_queued_jobs_batch(
+    session_factory: sessionmaker[Session],
+    current_time: datetime,
+    stale_threshold: timedelta,
+    limit: int,
+) -> int:
+
+    if current_time.tzinfo is None or current_time.utcoffset() is None:
+        raise ValueError("current_time must be timezone-aware")
+    if stale_threshold <= timedelta(0):
+        raise ValueError("stale_threshold must be greater than 0")
+    if limit <= 0:
+        raise ValueError("limit must be greater than 0")
+
+    cutoff_time = current_time - stale_threshold
+
+    latest_published_at = (
+        select(func.max(OutboxMessage.published_at))
+        .where(
+            OutboxMessage.job_id == Job.id,
+            OutboxMessage.event_type == OutboxEventType.PROCESS_JOB,
+        )
+        .correlate(Job)
+        .scalar_subquery()
+    )
+
+    reference_time = func.coalesce(
+        latest_published_at,
+        Job.queued_at,
+    )
+
+    has_unpublished_message = (
+        select(OutboxMessage.id)
+        .where(
+            OutboxMessage.job_id == Job.id,
+            OutboxMessage.event_type == OutboxEventType.PROCESS_JOB,
+            OutboxMessage.published_at.is_(None),
+        )
+        .correlate(Job)
+        .exists()
+    )
+
+    stmt = (
+        select(Job.id)
+        .where(
+            Job.status == JobStatus.QUEUED,
+            not_(has_unpublished_message),
+            reference_time <= cutoff_time,
+        )
+        .order_by(
+            reference_time.asc(),
+            Job.id.asc(),
+        )
+        .limit(limit)
+    )
+
+    selection_db = session_factory()
+
+    try:
+        job_ids = selection_db.scalars(stmt).all()
+    finally:
+        selection_db.close()
+
+    redispatched_count = 0
+
+    for job_id in job_ids:
+        db = session_factory()
+
+        try:
+            redispatched = redispatch_stale_queued_job(
+                db=db,
+                job_id=job_id,
+                current_time=current_time,
+                stale_threshold=stale_threshold,
+            )
+
+            if redispatched:
+                redispatched_count += 1
+        finally:
+            db.close()
+
+    return redispatched_count
