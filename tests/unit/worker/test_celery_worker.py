@@ -1,6 +1,9 @@
 from app.core.config import settings
 from app.worker.celery_app import celery_app
-from app.worker.tasks import run_expired_job_recovery_batch
+from app.worker.tasks import (
+    run_expired_job_recovery_batch,
+    run_stale_queued_job_redispatch_batch,
+)
 
 
 def test_celery_uses_configured_broker_url():
@@ -61,6 +64,16 @@ def test_expired_job_recovery_beat_schedule():
     schedule = celery_app.conf.beat_schedule["recover_expired_jobs"]
 
     assert schedule["task"] == run_expired_job_recovery_batch.name
+    assert schedule["task"] in celery_app.tasks
+    assert schedule["schedule"] == 60
+    assert schedule["args"] == ()
+    assert schedule["options"]["queue"] == "jobs"
+
+
+def test_stale_queued_job_redispatch_beat_schedule():
+    schedule = celery_app.conf.beat_schedule["redispatch_stale_queued_jobs"]
+
+    assert schedule["task"] == run_stale_queued_job_redispatch_batch.name
     assert schedule["task"] in celery_app.tasks
     assert schedule["schedule"] == 60
     assert schedule["args"] == ()

@@ -17,6 +17,7 @@ from app.worker.tasks import (
     process_job,
     run_expired_job_recovery_batch,
     run_outbox_publisher_batch,
+    run_stale_queued_job_redispatch_batch,
 )
 
 
@@ -1101,6 +1102,105 @@ def test_run_expired_job_recovery_batch_uses_fresh_timestamp(monkeypatch):
         call(
             session_factory=DBSession,
             recovery_time=second_time,
+            limit=100,
+        ),
+    ]
+
+
+def test_run_stale_queued_job_redispatch_batch_is_registered():
+    assert (
+        run_stale_queued_job_redispatch_batch.name
+        == "run_stale_queued_job_redispatch_batch"
+    )
+    assert "run_stale_queued_job_redispatch_batch" in celery_app.tasks
+
+
+@pytest.mark.parametrize(
+    "redispatched_count",
+    [
+        pytest.param(0, id="no_jobs_redispatched"),
+        pytest.param(3, id="jobs_redispatched"),
+    ],
+)
+def test_run_stale_queued_job_redispatch_batch_calls_service(
+    monkeypatch, redispatched_count
+):
+    reference_time = datetime(2026, 12, 17, 14, 30, tzinfo=UTC)
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.return_value = reference_time
+    service_mock = MagicMock(return_value=redispatched_count)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.datetime",
+        datetime_mock,
+    )
+    monkeypatch.setattr(
+        "app.worker.tasks.redispatch_stale_queued_jobs_batch", service_mock
+    )
+
+    result = run_stale_queued_job_redispatch_batch()
+
+    datetime_mock.now.assert_called_once_with(UTC)
+
+    service_mock.assert_called_once_with(
+        session_factory=DBSession,
+        current_time=reference_time,
+        stale_threshold=timedelta(minutes=5),
+        limit=100,
+    )
+
+    assert result == redispatched_count
+
+
+def test_run_stale_queued_job_redispatch_batch_propagates_error(monkeypatch):
+    service_error = RuntimeError("Redispatch failed")
+    service_mock = MagicMock(side_effect=service_error)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.redispatch_stale_queued_jobs_batch",
+        service_mock,
+    )
+
+    with pytest.raises(RuntimeError, match="Redispatch failed") as exc_info:
+        run_stale_queued_job_redispatch_batch()
+
+    assert exc_info.value is service_error
+    service_mock.assert_called_once()
+
+
+def test_run_stale_queued_job_redispatch_batch_uses_fresh_timestamp(monkeypatch):
+    first_time = datetime(2026, 12, 17, 14, 30, tzinfo=UTC)
+    second_time = first_time + timedelta(minutes=1)
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.side_effect = [first_time, second_time]
+    service_mock = MagicMock(return_value=0)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.datetime",
+        datetime_mock,
+    )
+    monkeypatch.setattr(
+        "app.worker.tasks.redispatch_stale_queued_jobs_batch",
+        service_mock,
+    )
+
+    run_stale_queued_job_redispatch_batch.run()
+    run_stale_queued_job_redispatch_batch.run()
+
+    assert datetime_mock.now.call_args_list == [call(UTC), call(UTC)]
+    assert service_mock.call_args_list == [
+        call(
+            session_factory=DBSession,
+            current_time=first_time,
+            stale_threshold=timedelta(minutes=5),
+            limit=100,
+        ),
+        call(
+            session_factory=DBSession,
+            current_time=second_time,
+            stale_threshold=timedelta(minutes=5),
             limit=100,
         ),
     ]

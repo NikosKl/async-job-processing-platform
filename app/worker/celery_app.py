@@ -30,5 +30,11 @@ celery_app.conf.update(
             "args": (),
             "options": {"queue": "jobs"},
         },
+        "redispatch_stale_queued_jobs": {
+            "task": "run_stale_queued_job_redispatch_batch",
+            "schedule": 60,
+            "args": (),
+            "options": {"queue": "jobs"},
+        },
     },
 )

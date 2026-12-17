@@ -12,7 +12,10 @@ from app.services.job_execution_service import (
     execute_claimed_job_async,
     handle_claimed_job_error,
 )
-from app.services.job_recovery_service import recover_expired_jobs_batch
+from app.services.job_recovery_service import (
+    recover_expired_jobs_batch,
+    redispatch_stale_queued_jobs_batch,
+)
 from app.services.job_service import claim_job_for_execution
 from app.services.outbox_publisher import publish_outbox_batch
 from app.worker.celery_app import celery_app
@@ -148,4 +151,16 @@ def run_expired_job_recovery_batch() -> int:
 
     return recover_expired_jobs_batch(
         session_factory=DBSession, recovery_time=recovery_time, limit=100
+    )
+
+
+@celery_app.task(name="run_stale_queued_job_redispatch_batch")
+def run_stale_queued_job_redispatch_batch() -> int:
+    current_time = datetime.now(UTC)
+
+    return redispatch_stale_queued_jobs_batch(
+        session_factory=DBSession,
+        current_time=current_time,
+        stale_threshold=timedelta(minutes=5),
+        limit=100,
     )
