@@ -41,6 +41,38 @@ class GitHubRepositoryResponse(BaseModel):
     pushed_at: str | None = Field(strict=True)
 
 
+def _resolve_github_redirect(
+    response_url: httpx.URL,
+    location: str | None,
+) -> httpx.URL:
+
+    if not location or any(char.isspace() for char in location):
+        raise RepositoryUnavailableError("Invalid GitHub redirect location")
+
+    try:
+        location_url = httpx.URL(location)
+
+        if (location_url.scheme or location.startswith("//")) and not location_url.host:
+            raise RepositoryUnavailableError("Invalid GitHub redirect location")
+
+        redirect_url = response_url.join(location)
+
+        if (
+            redirect_url.scheme != "https"
+            or redirect_url.host != "api.github.com"
+            or redirect_url.userinfo
+            or redirect_url.port not in (None, 443)
+        ):
+            raise RepositoryUnavailableError(
+                "GitHub redirect destination is not allowed"
+            )
+
+        return redirect_url
+
+    except (ValueError, httpx.InvalidURL) as exc:
+        raise RepositoryUnavailableError("Invalid GitHub redirect location") from exc
+
+
 class GitHubClient:
     def __init__(self, client: httpx.AsyncClient, token: str | None = None) -> None:
         self._client = client
@@ -61,15 +93,38 @@ class GitHubClient:
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
 
-        try:
-            response = await self._client.get(
-                url=url,
-                headers=headers,
-                timeout=10.0,
-                follow_redirects=False,
+        current_url = httpx.URL(url)
+        redirect_count = 0
+
+        while True:
+            try:
+                response = await self._client.get(
+                    url=current_url,
+                    headers=headers,
+                    timeout=10.0,
+                    follow_redirects=False,
+                )
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                raise GitHubUnavailableError() from exc
+            except httpx.RemoteProtocolError as exc:
+                if str(exc).startswith("Invalid URL in location header:"):
+                    raise RepositoryUnavailableError(
+                        "Invalid GitHub redirect location"
+                    ) from exc
+                raise
+
+            if response.status_code not in (301, 302, 303, 307, 308):
+                break
+
+            if redirect_count >= 3:
+                raise RepositoryUnavailableError("GitHub redirect limit exceeded")
+
+            current_url = _resolve_github_redirect(
+                response.url,
+                response.headers.get("Location"),
             )
-        except (httpx.TimeoutException, httpx.ConnectError) as exc:
-            raise GitHubUnavailableError() from exc
+
+            redirect_count += 1
 
         try:
             response.raise_for_status()

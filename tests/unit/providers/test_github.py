@@ -1333,3 +1333,351 @@ def test_github_client_preserves_403_with_unexpected_json(body):
             assert exc_info.value.response.status_code == 403
 
     asyncio.run(run_test())
+
+
+def test_github_client_follows_repository_redirect():
+    requested_urls = []
+
+    original_url = "https://api.github.com/repos/old-owner/old-repo"
+    canonical_url = "https://api.github.com/repos/new-owner/new-repo"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+
+        assert request.method == "GET"
+        assert request.headers["Authorization"] == "Bearer test-token"
+
+        if str(request.url) == original_url:
+            return httpx.Response(
+                status_code=301,
+                headers={"Location": canonical_url},
+            )
+
+        if str(request.url) == canonical_url:
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "owner": {"login": "new-owner"},
+                    "name": "new-repo",
+                    "stargazers_count": 100,
+                    "forks_count": 20,
+                    "open_issues_count": 5,
+                    "language": "Python",
+                    "archived": False,
+                    "pushed_at": "2026-11-05T14:30:00Z",
+                },
+            )
+
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    async def run_test():
+        transport = httpx.MockTransport(handler)
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client, token="test-token")
+
+            return await github_client.get_repository("old-owner", "old-repo")
+
+    result = asyncio.run(run_test())
+
+    assert requested_urls == [original_url, canonical_url]
+    assert result.owner == "new-owner"
+    assert result.repository == "new-repo"
+    assert result.stars == 100
+    assert result.forks == 20
+    assert result.open_issues == 5
+    assert result.language == "Python"
+    assert result.archived is False
+    assert result.last_push_at == datetime(2026, 11, 5, 14, 30, tzinfo=UTC)
+
+
+def test_github_client_resolves_relative_redirect():
+    requested_urls = []
+
+    original_url = "https://api.github.com/repos/old-owner/old-repo"
+    canonical_url = "https://api.github.com/repos/fastapi/fastapi"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+
+        if str(request.url) == original_url:
+            return httpx.Response(
+                status_code=301,
+                headers={"Location": "/repos/fastapi/fastapi"},
+            )
+
+        if str(request.url) == canonical_url:
+            return successful_repo_handler(request)
+
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    async def run_test():
+        transport = httpx.MockTransport(handler)
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            return await github_client.get_repository("old-owner", "old-repo")
+
+    result = asyncio.run(run_test())
+
+    assert requested_urls == [original_url, canonical_url]
+    assert result.owner == "fastapi"
+    assert result.repository == "fastapi"
+    assert result.stars == 100
+
+
+def test_github_client_allows_three_redirects():
+    requested_urls = []
+
+    urls = [
+        "https://api.github.com/repos/old-owner/old-repo",
+        "https://api.github.com/repos/intermediate/first",
+        "https://api.github.com/repos/intermediate/second",
+        "https://api.github.com/repos/fastapi/fastapi",
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        index = len(requested_urls) - 1
+
+        assert index < len(urls), "Unexpected extra request"
+        assert str(request.url) == urls[index]
+
+        if index < 3:
+            return httpx.Response(
+                status_code=301,
+                headers={"Location": urls[index + 1]},
+            )
+
+        return successful_repo_handler(request)
+
+    async def run_test():
+        transport = httpx.MockTransport(handler)
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            return await github_client.get_repository("old-owner", "old-repo")
+
+    result = asyncio.run(run_test())
+
+    assert requested_urls == urls
+    assert result.owner == "fastapi"
+    assert result.repository == "fastapi"
+    assert result.stars == 100
+
+
+def test_github_client_rejects_fourth_redirect():
+    requested_urls = []
+
+    urls = [
+        "https://api.github.com/repos/old-owner/old-repo",
+        "https://api.github.com/repos/intermediate/first",
+        "https://api.github.com/repos/intermediate/second",
+        "https://api.github.com/repos/intermediate/third",
+        "https://api.github.com/repos/fastapi/fastapi",
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        index = len(requested_urls) - 1
+
+        assert index < 4, "Client followed a fourth redirect"
+        assert str(request.url) == urls[index]
+
+        return httpx.Response(
+            status_code=301,
+            headers={"Location": urls[index + 1]},
+        )
+
+    async def run_test():
+        transport = httpx.MockTransport(handler)
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            await github_client.get_repository("old-owner", "old-repo")
+
+    with pytest.raises(
+        RepositoryUnavailableError,
+        match="GitHub redirect limit exceeded",
+    ):
+        asyncio.run(run_test())
+
+    assert requested_urls == urls[:4]
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        pytest.param(None, id="missing-location"),
+        pytest.param("", id="empty-location"),
+        pytest.param("   ", id="whitespace-location"),
+        pytest.param("https://", id="missing-host"),
+        pytest.param(
+            "https://api.github.com:invalid/repos/fastapi/fastapi",
+            id="invalid-port",
+        ),
+    ],
+)
+def test_github_client_rejects_missing_or_invalid_redirect_location(location):
+    requested_urls = []
+    original_url = "https://api.github.com/repos/old-owner/old-repo"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+
+        assert len(requested_urls) == 1, "Invalid redirect was followed"
+        assert str(request.url) == original_url
+
+        headers = {} if location is None else {"Location": location}
+
+        return httpx.Response(
+            status_code=301,
+            headers=headers,
+        )
+
+    async def run_test():
+        transport = httpx.MockTransport(handler)
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            await github_client.get_repository("old-owner", "old-repo")
+
+    with pytest.raises(RepositoryUnavailableError):
+        asyncio.run(run_test())
+
+    assert requested_urls == [original_url]
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        pytest.param(
+            "http://api.github.com/repos/fastapi/fastapi",
+            id="http-scheme",
+        ),
+        pytest.param(
+            "https://example.com/repos/fastapi/fastapi",
+            id="different-host",
+        ),
+        pytest.param(
+            "https://api.github.com.example.com/repos/fastapi/fastapi",
+            id="lookalike-host",
+        ),
+        pytest.param(
+            "//example.com/repos/fastapi/fastapi",
+            id="relative-scheme-different-host",
+        ),
+        pytest.param(
+            "https://user:password@api.github.com/repos/fastapi/fastapi",
+            id="embedded-credentials",
+        ),
+        pytest.param(
+            "https://api.github.com:8443/repos/fastapi/fastapi",
+            id="alternate-port",
+        ),
+    ],
+)
+def test_github_client_rejects_disallowed_redirect_destination(location):
+    requested_urls = []
+    original_url = "https://api.github.com/repos/old-owner/old-repo"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+
+        assert len(requested_urls) == 1, "Disallowed destination was requested"
+        assert str(request.url) == original_url
+        assert request.headers["Authorization"] == "Bearer test-token"
+
+        return httpx.Response(
+            status_code=301,
+            headers={"Location": location},
+        )
+
+    async def run_test():
+        transport = httpx.MockTransport(handler)
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client, token="test-token")
+
+            await github_client.get_repository("old-owner", "old-repo")
+
+    with pytest.raises(RepositoryUnavailableError):
+        asyncio.run(run_test())
+
+    assert requested_urls == [original_url]
+
+
+@pytest.mark.parametrize(
+    ("status_code", "headers", "expected_error"),
+    [
+        pytest.param(
+            404,
+            {},
+            RepositoryUnavailableError,
+            id="not-found",
+        ),
+        pytest.param(
+            429,
+            {"Retry-After": "30"},
+            GitHubRateLimitError,
+            id="rate-limited-429",
+        ),
+        pytest.param(
+            403,
+            {"Retry-After": "30"},
+            GitHubRateLimitError,
+            id="rate-limited-403",
+        ),
+        pytest.param(
+            503,
+            {},
+            GitHubUnavailableError,
+            id="server-error",
+        ),
+    ],
+)
+def test_github_client_preserves_error_classification_after_redirect(
+    status_code, headers, expected_error
+):
+    requested_urls = []
+
+    original_url = "https://api.github.com/repos/old-owner/old-repo"
+    canonical_url = "https://api.github.com/repos/fastapi/fastapi"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+
+        if str(request.url) == original_url:
+            return httpx.Response(
+                status_code=301,
+                headers={"Location": canonical_url},
+            )
+
+        if str(request.url) == canonical_url:
+            return httpx.Response(
+                status_code=status_code,
+                headers=headers,
+                json={"message": "Provider error"},
+            )
+
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    async def run_test():
+        transport = httpx.MockTransport(handler)
+
+        async with httpx.AsyncClient(transport=transport) as client:
+            github_client = GitHubClient(client)
+
+            await github_client.get_repository("old-owner", "old-repo")
+
+    with pytest.raises(expected_error) as exc_info:
+        asyncio.run(run_test())
+
+    assert requested_urls == [original_url, canonical_url]
+
+    if isinstance(exc_info.value, GitHubRateLimitError):
+        assert exc_info.value.retry_after_seconds == 30.0
