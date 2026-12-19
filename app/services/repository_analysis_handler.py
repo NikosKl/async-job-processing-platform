@@ -1,6 +1,8 @@
 import asyncio
+import logging
 from asyncio import Semaphore
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
@@ -12,6 +14,8 @@ from app.domain.repository_analysis import (
     RepositoryAnalysisSuccess,
 )
 from app.domain.repository_errors import classify_repository_error
+
+logger = logging.getLogger(__name__)
 
 
 class RepositoryProvider(Protocol):
@@ -89,9 +93,24 @@ async def analyze_repository_with_retries(
                     delay = max(error.retry_after_seconds, previous_rate_limit_wait * 2)
 
                 previous_rate_limit_wait = delay
-                await sleep(delay)
             else:
-                await sleep(attempt_count)
+                delay = attempt_count
+
+            expected_retry_at = datetime.now(UTC) + timedelta(seconds=delay)
+
+            logger.info(
+                "repository_retry_scheduled",
+                extra={
+                    "item_id": str(repository.item_id),
+                    "repository": f"{repository.owner}/{repository.repository}",
+                    "failed_attempt_number": attempt_count,
+                    "next_attempt_number": attempt_count + 1,
+                    "error_type": type(error).__name__,
+                    "delay_seconds": delay,
+                    "expected_retry_at": expected_retry_at.isoformat(),
+                },
+            )
+            await sleep(delay)
 
     raise RuntimeError("Retry loop ended without a result or failure")
 

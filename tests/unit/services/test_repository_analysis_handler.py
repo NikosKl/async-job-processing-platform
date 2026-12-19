@@ -1,6 +1,8 @@
 import asyncio
+import logging
 from contextlib import aclosing
-from unittest.mock import AsyncMock, call
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, call
 from uuid import uuid4
 
 import pytest
@@ -938,7 +940,8 @@ def test_analyze_repositories_with_retries_preserves_completion_order():
         release = {item.repository: asyncio.Event() for item in items}
 
         class FakeProvider:
-            async def get_repository(self, owner, repository):
+            @staticmethod
+            async def get_repository(owner, repository):
                 started[repository].set()
                 await release[repository].wait()
 
@@ -1431,3 +1434,443 @@ def test_rate_limit_wait_increases_when_delay_decreases():
         assert exc_info.value.__cause__ is errors[2]
 
     asyncio.run(run_test())
+
+
+def test_analyze_repository_logs_transient_retry(caplog, monkeypatch):
+    item = RepositoryAnalysisItemInput(
+        item_id=uuid4(),
+        owner="fastapi",
+        repository="fastapi",
+    )
+
+    expected_result = RepositoryAnalysisResult(
+        owner="fastapi",
+        repository="fastapi",
+        stars=100,
+        forks=20,
+        open_issues=5,
+    )
+
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def get_repository(self, owner, repository):
+            self.calls.append((owner, repository))
+            if len(self.calls) == 1:
+                raise GitHubUnavailableError("GitHub is temporarily unavailable")
+            return expected_result
+
+    fake_provider = FakeProvider()
+
+    sleep_mock = AsyncMock()
+
+    reference_time = datetime(2026, 12, 19, 14, 30, tzinfo=UTC)
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.return_value = reference_time
+
+    monkeypatch.setattr(
+        "app.services.repository_analysis_handler.datetime",
+        datetime_mock,
+    )
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.repository_analysis_handler",
+    )
+
+    async def run_test():
+        result, attempt_count = await analyze_repository_with_retries(
+            provider=fake_provider,
+            repository=item,
+            semaphore=asyncio.Semaphore(1),
+            sleep=sleep_mock,
+        )
+
+        assert result == expected_result
+        assert attempt_count == 2
+
+    asyncio.run(run_test())
+
+    sleep_mock.assert_awaited_once_with(1)
+
+    retry_records = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "repository_retry_scheduled"
+    ]
+
+    assert len(retry_records) == 1
+
+    record = retry_records[0]
+    fields = vars(record)
+
+    assert record.levelno == logging.INFO
+    assert fields["item_id"] == str(item.item_id)
+    assert fields["repository"] == "fastapi/fastapi"
+    assert fields["failed_attempt_number"] == 1
+    assert fields["next_attempt_number"] == 2
+    assert fields["error_type"] == "GitHubUnavailableError"
+    assert fields["delay_seconds"] == 1
+    assert (
+        fields["expected_retry_at"]
+        == (reference_time + timedelta(seconds=1)).isoformat()
+    )
+
+
+def test_analyze_repository_logs_rate_limit_retry(caplog, monkeypatch):
+    item = RepositoryAnalysisItemInput(
+        item_id=uuid4(),
+        owner="fastapi",
+        repository="fastapi",
+    )
+
+    expected_result = RepositoryAnalysisResult(
+        owner="fastapi",
+        repository="fastapi",
+        stars=100,
+        forks=20,
+        open_issues=5,
+    )
+
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def get_repository(self, owner, repository):
+            self.calls.append((owner, repository))
+            if len(self.calls) == 1:
+                raise GitHubRateLimitError(retry_after_seconds=30.0)
+            return expected_result
+
+    fake_provider = FakeProvider()
+
+    sleep_mock = AsyncMock()
+
+    reference_time = datetime(2026, 12, 19, 14, 30, tzinfo=UTC)
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.return_value = reference_time
+
+    monkeypatch.setattr(
+        "app.services.repository_analysis_handler.datetime",
+        datetime_mock,
+    )
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.repository_analysis_handler",
+    )
+
+    async def run_test():
+        result, attempt_count = await analyze_repository_with_retries(
+            provider=fake_provider,
+            repository=item,
+            semaphore=asyncio.Semaphore(1),
+            sleep=sleep_mock,
+        )
+
+        assert result == expected_result
+        assert attempt_count == 2
+
+    asyncio.run(run_test())
+
+    sleep_mock.assert_awaited_once_with(30.0)
+
+    retry_records = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "repository_retry_scheduled"
+    ]
+
+    assert len(retry_records) == 1
+
+    record = retry_records[0]
+    fields = vars(record)
+
+    assert record.levelno == logging.INFO
+    assert fields["item_id"] == str(item.item_id)
+    assert fields["repository"] == "fastapi/fastapi"
+    assert fields["failed_attempt_number"] == 1
+    assert fields["next_attempt_number"] == 2
+    assert fields["error_type"] == "GitHubRateLimitError"
+    assert fields["delay_seconds"] == 30.0
+    assert (
+        fields["expected_retry_at"]
+        == (reference_time + timedelta(seconds=30)).isoformat()
+    )
+
+
+def test_analyze_repository_logs_rate_limit_backoff(caplog, monkeypatch):
+    item = RepositoryAnalysisItemInput(
+        item_id=uuid4(),
+        owner="fastapi",
+        repository="fastapi",
+    )
+
+    expected_result = RepositoryAnalysisResult(
+        owner="fastapi",
+        repository="fastapi",
+        stars=100,
+        forks=20,
+        open_issues=5,
+    )
+
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def get_repository(self, owner, repository):
+            self.calls.append((owner, repository))
+            if len(self.calls) <= 2:
+                raise GitHubRateLimitError(retry_after_seconds=30.0)
+            return expected_result
+
+    fake_provider = FakeProvider()
+
+    sleep_mock = AsyncMock()
+
+    reference_time = datetime(2026, 12, 19, 14, 30, tzinfo=UTC)
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.return_value = reference_time
+
+    monkeypatch.setattr(
+        "app.services.repository_analysis_handler.datetime",
+        datetime_mock,
+    )
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.repository_analysis_handler",
+    )
+
+    async def run_test():
+        result, attempt_count = await analyze_repository_with_retries(
+            provider=fake_provider,
+            repository=item,
+            semaphore=asyncio.Semaphore(1),
+            sleep=sleep_mock,
+        )
+
+        assert result == expected_result
+        assert attempt_count == 3
+
+    asyncio.run(run_test())
+
+    assert sleep_mock.await_args_list == [call(30.0), call(60.0)]
+
+    retry_records = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "repository_retry_scheduled"
+    ]
+
+    assert len(retry_records) == 2
+
+    first_fields = vars(retry_records[0])
+    second_fields = vars(retry_records[1])
+
+    assert first_fields["failed_attempt_number"] == 1
+    assert first_fields["next_attempt_number"] == 2
+    assert first_fields["error_type"] == "GitHubRateLimitError"
+    assert first_fields["delay_seconds"] == 30.0
+    assert (
+        first_fields["expected_retry_at"]
+        == (reference_time + timedelta(seconds=30)).isoformat()
+    )
+
+    assert second_fields["failed_attempt_number"] == 2
+    assert second_fields["next_attempt_number"] == 3
+    assert second_fields["error_type"] == "GitHubRateLimitError"
+    assert second_fields["delay_seconds"] == 60.0
+    assert (
+        second_fields["expected_retry_at"]
+        == (reference_time + timedelta(seconds=60)).isoformat()
+    )
+
+
+def test_analyze_repository_does_not_log_retry_on_immediate_success(caplog):
+    item = RepositoryAnalysisItemInput(
+        item_id=uuid4(),
+        owner="fastapi",
+        repository="fastapi",
+    )
+
+    expected_result = RepositoryAnalysisResult(
+        owner="fastapi",
+        repository="fastapi",
+        stars=100,
+        forks=20,
+        open_issues=5,
+    )
+
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def get_repository(self, owner, repository):
+            self.calls.append((owner, repository))
+            return expected_result
+
+    fake_provider = FakeProvider()
+    sleep_mock = AsyncMock()
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.repository_analysis_handler",
+    )
+
+    async def run_test():
+        result, attempt_count = await analyze_repository_with_retries(
+            provider=fake_provider,
+            repository=item,
+            semaphore=asyncio.Semaphore(1),
+            sleep=sleep_mock,
+        )
+
+        assert result == expected_result
+        assert attempt_count == 1
+
+    asyncio.run(run_test())
+
+    assert fake_provider.calls == [("fastapi", "fastapi")]
+    sleep_mock.assert_not_awaited()
+
+    retry_records = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "repository_retry_scheduled"
+    ]
+
+    assert retry_records == []
+
+
+def test_analyze_repository_does_not_log_retry_on_permanent_failure(caplog):
+    item = RepositoryAnalysisItemInput(
+        item_id=uuid4(),
+        owner="fastapi",
+        repository="fastapi",
+    )
+
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def get_repository(self, owner, repository):
+            self.calls.append((owner, repository))
+            raise RepositoryUnavailableError("Repository not found or inaccessible")
+
+    fake_provider = FakeProvider()
+    sleep_mock = AsyncMock()
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.repository_analysis_handler",
+    )
+
+    async def run_test():
+        with pytest.raises(RepositoryAnalysisFailedError) as exc_info:
+            await analyze_repository_with_retries(
+                provider=fake_provider,
+                repository=item,
+                semaphore=asyncio.Semaphore(1),
+                sleep=sleep_mock,
+            )
+
+        assert exc_info.value.attempt_count == 1
+        assert isinstance(exc_info.value.__cause__, RepositoryUnavailableError)
+
+    asyncio.run(run_test())
+
+    assert fake_provider.calls == [("fastapi", "fastapi")]
+    sleep_mock.assert_not_awaited()
+
+    retry_records = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "repository_retry_scheduled"
+    ]
+
+    assert retry_records == []
+
+
+def test_analyze_repository_does_not_log_retry_after_final_attempt(caplog, monkeypatch):
+    item = RepositoryAnalysisItemInput(
+        item_id=uuid4(),
+        owner="fastapi",
+        repository="fastapi",
+    )
+
+    class FakeProvider:
+        def __init__(self):
+            self.calls = []
+
+        async def get_repository(self, owner, repository):
+            self.calls.append((owner, repository))
+            raise GitHubUnavailableError("GitHub is temporarily unavailable")
+
+    fake_provider = FakeProvider()
+    sleep_mock = AsyncMock()
+
+    reference_time = datetime(2026, 12, 19, 14, 30, tzinfo=UTC)
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.return_value = reference_time
+
+    monkeypatch.setattr(
+        "app.services.repository_analysis_handler.datetime",
+        datetime_mock,
+    )
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.repository_analysis_handler",
+    )
+
+    async def run_test():
+        with pytest.raises(RepositoryAnalysisFailedError) as exc_info:
+            await analyze_repository_with_retries(
+                provider=fake_provider,
+                repository=item,
+                semaphore=asyncio.Semaphore(1),
+                sleep=sleep_mock,
+            )
+
+        assert exc_info.value.attempt_count == 3
+        assert isinstance(exc_info.value.__cause__, GitHubUnavailableError)
+
+    asyncio.run(run_test())
+
+    assert fake_provider.calls == [("fastapi", "fastapi")] * 3
+    assert sleep_mock.await_args_list == [call(1), call(2)]
+
+    retry_records = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "repository_retry_scheduled"
+    ]
+
+    assert len(retry_records) == 2
+
+    first_fields = vars(retry_records[0])
+    second_fields = vars(retry_records[1])
+
+    assert first_fields["failed_attempt_number"] == 1
+    assert first_fields["next_attempt_number"] == 2
+    assert first_fields["error_type"] == "GitHubUnavailableError"
+    assert first_fields["delay_seconds"] == 1
+    assert (
+        first_fields["expected_retry_at"]
+        == (reference_time + timedelta(seconds=1)).isoformat()
+    )
+
+    assert second_fields["failed_attempt_number"] == 2
+    assert second_fields["next_attempt_number"] == 3
+    assert second_fields["error_type"] == "GitHubUnavailableError"
+    assert second_fields["delay_seconds"] == 2
+    assert (
+        second_fields["expected_retry_at"]
+        == (reference_time + timedelta(seconds=2)).isoformat()
+    )
