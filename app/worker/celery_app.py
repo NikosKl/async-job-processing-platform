@@ -23,6 +23,18 @@ celery_app.conf.update(
             "schedule": 10,
             "args": (),
             "options": {"queue": "jobs"},
-        }
+        },
+        "recover_expired_jobs": {
+            "task": "run_expired_job_recovery_batch",
+            "schedule": 60,
+            "args": (),
+            "options": {"queue": "jobs"},
+        },
+        "redispatch_stale_queued_jobs": {
+            "task": "run_stale_queued_job_redispatch_batch",
+            "schedule": 60,
+            "args": (),
+            "options": {"queue": "jobs"},
+        },
     },
 )

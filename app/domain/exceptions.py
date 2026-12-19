@@ -49,3 +49,7 @@ class GitHubRateLimitError(Exception):
         super().__init__(f"GitHub rate limit exceeded: {retry_after_seconds} seconds")
 
         self.retry_after_seconds = retry_after_seconds
+
+
+class ExecutionOwnershipLost(Exception):
+    pass

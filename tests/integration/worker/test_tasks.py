@@ -1543,3 +1543,132 @@ def test_process_job_exhausted_retries_fail_job(test_session_factory):
 
             assert len(items) == 1
             assert items[0].status == RepositoryStatus.PENDING
+
+
+def test_process_job_isolates_rejected_repository_redirect(
+    test_session_factory,
+):
+    requested_urls = []
+
+    successful_url = "https://api.github.com/repos/fastapi/fastapi"
+    redirect_url = "https://api.github.com/repos/old-owner/old-repo"
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        url = str(http_request.url)
+        requested_urls.append(url)
+
+        if url == redirect_url:
+            return httpx.Response(
+                status_code=301,
+                headers={"Location": "https://example.com/repos/new-owner/new-repo"},
+            )
+
+        if url == successful_url:
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "owner": {"login": "fastapi"},
+                    "name": "fastapi",
+                    "stargazers_count": 100,
+                    "forks_count": 20,
+                    "open_issues_count": 5,
+                    "language": "Python",
+                    "archived": False,
+                    "pushed_at": "2026-12-01T14:30:00Z",
+                },
+            )
+
+        raise AssertionError(f"Unexpected request: {http_request.url}")
+
+    transport = httpx.MockTransport(handler)
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=[
+                "fastapi/fastapi",
+                "old-owner/old-repo",
+            ],
+        ),
+    )
+
+    with test_session_factory() as db:
+        user = create_user(
+            db=db,
+            email="redirect-isolation@example.com",
+            hashed_password="unused-test-password",
+        )
+
+        job = create_job(
+            db=db,
+            user_id=user.id,
+            request=request,
+            idempotency_key="redirect-isolation",
+            request_hash=hash_job_request(request),
+        )
+
+        job_id = job.id
+        db.commit()
+
+    with (
+        patch("app.worker.tasks.DBSession", new=test_session_factory),
+        patch(
+            "app.worker.tasks.github_client_context",
+            new=partial(github_client_context, transport=transport),
+        ),
+    ):
+        process_job.run(str(job_id))
+
+    assert sorted(requested_urls) == sorted([successful_url, redirect_url])
+
+    with test_session_factory() as db:
+        job = db.get(Job, job_id)
+
+        assert job is not None
+        assert job.status == JobStatus.COMPLETED
+        assert job.attempt_count == 1
+        assert job.progress_completed == job.progress_total == 2
+        assert job.result_summary == {
+            "total": 2,
+            "succeeded": 1,
+            "failed": 1,
+        }
+        assert job.finished_at is not None
+        assert job.execution_token is None
+        assert job.lease_expires_at is None
+
+        items = db.scalars(
+            select(RepositoryAnalysisItem).where(
+                RepositoryAnalysisItem.job_id == job_id
+            )
+        ).all()
+
+        assert len(items) == 2
+        items_by_name = {item.repository_name: item for item in items}
+
+        successful_item = items_by_name["fastapi"]
+
+        assert successful_item.status == RepositoryStatus.SUCCEEDED
+        assert successful_item.stars == 100
+        assert successful_item.forks == 20
+        assert successful_item.open_issues == 5
+        assert successful_item.attempt_count == 1
+        assert successful_item.error_type is None
+        assert successful_item.completed_at is not None
+
+        failed_item = items_by_name["old-repo"]
+
+        assert failed_item.status == RepositoryStatus.FAILED
+        assert failed_item.error_type == "RepositoryUnavailableError"
+        assert failed_item.attempt_count == 1
+        assert failed_item.stars is None
+        assert failed_item.completed_at is not None
+
+        attempt = db.scalars(
+            select(JobAttempt).where(JobAttempt.job_id == job_id)
+        ).one()
+
+        assert attempt.status == JobAttemptStatus.SUCCEEDED
+        assert attempt.finished_at is not None
+        assert attempt.error_type is None
+        assert attempt.error_message is None

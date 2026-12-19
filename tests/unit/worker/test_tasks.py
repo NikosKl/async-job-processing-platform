@@ -1,16 +1,23 @@
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.db.session import DBSession
+from app.domain.exceptions import ExecutionOwnershipLost
 from app.worker.celery_app import celery_app
 from app.worker.tasks import (
+    LEASE_DURATION,
     OUTBOX_BATCH_SIZE,
     _execute_job_with_github,
+    _execute_job_with_heartbeat,
     process_job,
+    run_expired_job_recovery_batch,
     run_outbox_publisher_batch,
+    run_stale_queued_job_redispatch_batch,
 )
 
 
@@ -416,3 +423,784 @@ def test_execute_job_with_github_passes_configured_token(token):
 
                 client_mock.assert_called_once_with(token=token)
                 execute_mock.assert_awaited_once()
+
+
+def test_execute_job_with_heartbeat_runs_both_tasks(monkeypatch):
+    db = MagicMock()
+    job_id = uuid.uuid4()
+    execution_token = uuid.uuid4()
+
+    async def scenario():
+        execution_started = asyncio.Event()
+        heartbeat_started = asyncio.Event()
+        release_heartbeat = asyncio.Event()
+
+        async def fake_execution(**_kwargs):
+            execution_started.set()
+            await heartbeat_started.wait()
+
+        async def fake_heartbeat(**_kwargs):
+            heartbeat_started.set()
+            await execution_started.wait()
+            await release_heartbeat.wait()
+
+        execution_mock = AsyncMock(side_effect=fake_execution)
+        heartbeat_mock = AsyncMock(side_effect=fake_heartbeat)
+
+        monkeypatch.setattr(
+            "app.worker.tasks._execute_job_with_github",
+            execution_mock,
+        )
+
+        monkeypatch.setattr(
+            "app.worker.tasks.run_job_heartbeat",
+            heartbeat_mock,
+        )
+
+        await asyncio.wait_for(
+            _execute_job_with_heartbeat(
+                db=db,
+                job_id=job_id,
+                execution_token=execution_token,
+            ),
+            timeout=5,
+        )
+
+        assert execution_started.is_set()
+        assert heartbeat_started.is_set()
+
+        execution_mock.assert_awaited_once_with(
+            db=db,
+            job_id=job_id,
+            execution_token=execution_token,
+        )
+
+        heartbeat_mock.assert_awaited_once_with(
+            job_id=job_id,
+            execution_token=execution_token,
+            session_factory=DBSession,
+            lease_duration=LEASE_DURATION,
+            renewal_interval=60.0,
+        )
+
+    asyncio.run(scenario())
+
+
+def test_execute_job_with_heartbeat_cancels_heartbeat_on_success(monkeypatch):
+    db = MagicMock()
+    job_id = uuid.uuid4()
+    execution_token = uuid.uuid4()
+
+    async def scenario():
+        heartbeat_started = asyncio.Event()
+        heartbeat_cancelled = asyncio.Event()
+        heartbeat_cleaned_up = asyncio.Event()
+        release_heartbeat = asyncio.Event()
+
+        async def fake_execution(**_kwargs):
+            await heartbeat_started.wait()
+
+        async def fake_heartbeat(**_kwargs):
+            heartbeat_started.set()
+
+            try:
+                await release_heartbeat.wait()
+            except asyncio.CancelledError:
+                heartbeat_cancelled.set()
+                raise
+            finally:
+                await asyncio.sleep(0)
+                heartbeat_cleaned_up.set()
+
+        execution_mock = AsyncMock(side_effect=fake_execution)
+        heartbeat_mock = AsyncMock(side_effect=fake_heartbeat)
+
+        monkeypatch.setattr(
+            "app.worker.tasks._execute_job_with_github",
+            execution_mock,
+        )
+
+        monkeypatch.setattr(
+            "app.worker.tasks.run_job_heartbeat",
+            heartbeat_mock,
+        )
+
+        await asyncio.wait_for(
+            _execute_job_with_heartbeat(
+                db=db,
+                job_id=job_id,
+                execution_token=execution_token,
+            ),
+            timeout=5,
+        )
+
+        assert heartbeat_started.is_set()
+        assert heartbeat_cancelled.is_set()
+        assert heartbeat_cleaned_up.is_set()
+
+        execution_mock.assert_awaited_once()
+        heartbeat_mock.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_execute_job_with_heartbeat_cancels_heartbeat_on_execution_error(
+    monkeypatch,
+):
+    db = MagicMock()
+    job_id = uuid.uuid4()
+    execution_token = uuid.uuid4()
+    error = RuntimeError("Execution failed")
+
+    async def scenario():
+        heartbeat_started = asyncio.Event()
+        heartbeat_cancelled = asyncio.Event()
+        heartbeat_cleaned_up = asyncio.Event()
+        release_heartbeat = asyncio.Event()
+
+        async def fake_execution(**_kwargs):
+            await heartbeat_started.wait()
+            raise error
+
+        async def fake_heartbeat(**_kwargs):
+            heartbeat_started.set()
+
+            try:
+                await release_heartbeat.wait()
+            except asyncio.CancelledError:
+                heartbeat_cancelled.set()
+                raise
+            finally:
+                await asyncio.sleep(0)
+                heartbeat_cleaned_up.set()
+
+        execution_mock = AsyncMock(side_effect=fake_execution)
+        heartbeat_mock = AsyncMock(side_effect=fake_heartbeat)
+
+        monkeypatch.setattr(
+            "app.worker.tasks._execute_job_with_github",
+            execution_mock,
+        )
+
+        monkeypatch.setattr(
+            "app.worker.tasks.run_job_heartbeat",
+            heartbeat_mock,
+        )
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await asyncio.wait_for(
+                _execute_job_with_heartbeat(
+                    db=db,
+                    job_id=job_id,
+                    execution_token=execution_token,
+                ),
+                timeout=5,
+            )
+
+        assert exc_info.value is error
+
+        assert heartbeat_started.is_set()
+        assert heartbeat_cancelled.is_set()
+        assert heartbeat_cleaned_up.is_set()
+
+        execution_mock.assert_awaited_once()
+        heartbeat_mock.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_execute_job_with_heartbeat_cancels_execution_on_ownership_loss(
+    monkeypatch,
+):
+    db = MagicMock()
+    job_id = uuid.uuid4()
+    execution_token = uuid.uuid4()
+    error = ExecutionOwnershipLost()
+
+    async def scenario():
+        execution_started = asyncio.Event()
+        execution_cancelled = asyncio.Event()
+        execution_cleaned_up = asyncio.Event()
+        release_execution = asyncio.Event()
+
+        async def fake_execution(**_kwargs):
+            execution_started.set()
+
+            try:
+                await release_execution.wait()
+            except asyncio.CancelledError:
+                execution_cancelled.set()
+                raise
+            finally:
+                await asyncio.sleep(0)
+                execution_cleaned_up.set()
+
+        async def fake_heartbeat(**_kwargs):
+            await execution_started.wait()
+            raise error
+
+        execution_mock = AsyncMock(side_effect=fake_execution)
+        heartbeat_mock = AsyncMock(side_effect=fake_heartbeat)
+
+        monkeypatch.setattr(
+            "app.worker.tasks._execute_job_with_github",
+            execution_mock,
+        )
+
+        monkeypatch.setattr(
+            "app.worker.tasks.run_job_heartbeat",
+            heartbeat_mock,
+        )
+
+        with pytest.raises(ExecutionOwnershipLost) as exc_info:
+            await asyncio.wait_for(
+                _execute_job_with_heartbeat(
+                    db=db,
+                    job_id=job_id,
+                    execution_token=execution_token,
+                ),
+                timeout=5,
+            )
+
+        assert exc_info.value is error
+
+        assert execution_started.is_set()
+        assert execution_cancelled.is_set()
+        assert execution_cleaned_up.is_set()
+
+        execution_mock.assert_awaited_once()
+        heartbeat_mock.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_execute_job_with_heartbeat_cancels_execution_on_heartbeat_error(
+    monkeypatch,
+):
+    db = MagicMock()
+    job_id = uuid.uuid4()
+    execution_token = uuid.uuid4()
+    error = SQLAlchemyError("Lease renewal failed")
+
+    async def scenario():
+        execution_started = asyncio.Event()
+        execution_cancelled = asyncio.Event()
+        execution_cleaned_up = asyncio.Event()
+        release_execution = asyncio.Event()
+
+        async def fake_execution(**_kwargs):
+            execution_started.set()
+
+            try:
+                await release_execution.wait()
+            except asyncio.CancelledError:
+                execution_cancelled.set()
+                raise
+            finally:
+                await asyncio.sleep(0)
+                execution_cleaned_up.set()
+
+        async def fake_heartbeat(**_kwargs):
+            await execution_started.wait()
+            raise error
+
+        execution_mock = AsyncMock(side_effect=fake_execution)
+        heartbeat_mock = AsyncMock(side_effect=fake_heartbeat)
+
+        monkeypatch.setattr(
+            "app.worker.tasks._execute_job_with_github",
+            execution_mock,
+        )
+
+        monkeypatch.setattr(
+            "app.worker.tasks.run_job_heartbeat",
+            heartbeat_mock,
+        )
+
+        with pytest.raises(SQLAlchemyError) as exc_info:
+            await asyncio.wait_for(
+                _execute_job_with_heartbeat(
+                    db=db,
+                    job_id=job_id,
+                    execution_token=execution_token,
+                ),
+                timeout=5,
+            )
+
+        assert exc_info.value is error
+
+        assert execution_started.is_set()
+        assert execution_cancelled.is_set()
+        assert execution_cleaned_up.is_set()
+
+        execution_mock.assert_awaited_once()
+        heartbeat_mock.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_execute_job_with_heartbeat_cleans_up_on_cancellation(monkeypatch):
+    db = MagicMock()
+    job_id = uuid.uuid4()
+    execution_token = uuid.uuid4()
+
+    async def scenario():
+        execution_started = asyncio.Event()
+        execution_cancelled = asyncio.Event()
+        execution_cleaned_up = asyncio.Event()
+
+        heartbeat_started = asyncio.Event()
+        heartbeat_cancelled = asyncio.Event()
+        heartbeat_cleaned_up = asyncio.Event()
+
+        release_tasks = asyncio.Event()
+
+        async def fake_execution(**_kwargs):
+            execution_started.set()
+
+            try:
+                await release_tasks.wait()
+            except asyncio.CancelledError:
+                execution_cancelled.set()
+                raise
+            finally:
+                await asyncio.sleep(0)
+                execution_cleaned_up.set()
+
+        async def fake_heartbeat(**_kwargs):
+            heartbeat_started.set()
+
+            try:
+                await release_tasks.wait()
+            except asyncio.CancelledError:
+                heartbeat_cancelled.set()
+                raise
+            finally:
+                await asyncio.sleep(0)
+                heartbeat_cleaned_up.set()
+
+        execution_mock = AsyncMock(side_effect=fake_execution)
+        heartbeat_mock = AsyncMock(side_effect=fake_heartbeat)
+
+        monkeypatch.setattr(
+            "app.worker.tasks._execute_job_with_github",
+            execution_mock,
+        )
+
+        monkeypatch.setattr(
+            "app.worker.tasks.run_job_heartbeat",
+            heartbeat_mock,
+        )
+
+        coordinator_task = asyncio.create_task(
+            _execute_job_with_heartbeat(
+                db=db,
+                job_id=job_id,
+                execution_token=execution_token,
+            )
+        )
+
+        await asyncio.wait_for(execution_started.wait(), timeout=5)
+        await asyncio.wait_for(heartbeat_started.wait(), timeout=5)
+
+        coordinator_task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(coordinator_task, timeout=5)
+
+        assert coordinator_task.cancelled()
+
+        assert execution_cancelled.is_set()
+        assert execution_cleaned_up.is_set()
+
+        assert heartbeat_cancelled.is_set()
+        assert heartbeat_cleaned_up.is_set()
+
+        execution_mock.assert_awaited_once()
+        heartbeat_mock.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_execute_job_with_heartbeat_prioritizes_success_over_ownership_loss(
+    monkeypatch,
+):
+    db = MagicMock()
+    job_id = uuid.uuid4()
+    execution_token = uuid.uuid4()
+
+    async def scenario():
+        execution_started = asyncio.Event()
+        heartbeat_started = asyncio.Event()
+        release_tasks = asyncio.Event()
+        execution_completed = asyncio.Event()
+        heartbeat_rejected = asyncio.Event()
+
+        async def fake_execution(**_kwargs):
+            execution_started.set()
+            await release_tasks.wait()
+            execution_completed.set()
+
+        async def fake_heartbeat(**_kwargs):
+            heartbeat_started.set()
+            await release_tasks.wait()
+            heartbeat_rejected.set()
+            raise ExecutionOwnershipLost()
+
+        execution_mock = AsyncMock(side_effect=fake_execution)
+        heartbeat_mock = AsyncMock(side_effect=fake_heartbeat)
+
+        monkeypatch.setattr(
+            "app.worker.tasks._execute_job_with_github",
+            execution_mock,
+        )
+
+        monkeypatch.setattr(
+            "app.worker.tasks.run_job_heartbeat",
+            heartbeat_mock,
+        )
+
+        coordinator_task = asyncio.create_task(
+            _execute_job_with_heartbeat(
+                db=db,
+                job_id=job_id,
+                execution_token=execution_token,
+            )
+        )
+
+        await asyncio.wait_for(execution_started.wait(), timeout=5)
+        await asyncio.wait_for(heartbeat_started.wait(), timeout=5)
+
+        release_tasks.set()
+
+        await asyncio.wait_for(coordinator_task, timeout=5)
+
+        assert execution_completed.is_set()
+        assert heartbeat_rejected.is_set()
+
+        execution_mock.assert_awaited_once()
+        heartbeat_mock.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_process_job_skips_error_handler_on_ownership_loss(monkeypatch):
+    job_id = uuid.uuid4()
+    execution_token = uuid.uuid4()
+
+    db = MagicMock()
+    claim = MagicMock(execution_token=execution_token)
+
+    session_factory_mock = MagicMock(return_value=db)
+    claim_mock = MagicMock(return_value=claim)
+    execution_mock = AsyncMock(side_effect=ExecutionOwnershipLost())
+    error_handler_mock = MagicMock()
+
+    monkeypatch.setattr(
+        "app.worker.tasks.DBSession",
+        session_factory_mock,
+    )
+
+    monkeypatch.setattr(
+        "app.worker.tasks.claim_job_for_execution",
+        claim_mock,
+    )
+
+    monkeypatch.setattr(
+        "app.worker.tasks._execute_job_with_heartbeat",
+        execution_mock,
+    )
+
+    monkeypatch.setattr(
+        "app.worker.tasks.handle_claimed_job_error",
+        error_handler_mock,
+    )
+
+    process_job(str(job_id))
+
+    session_factory_mock.assert_called_once_with()
+    claim_mock.assert_called_once()
+
+    execution_mock.assert_awaited_once_with(
+        db=db,
+        job_id=job_id,
+        execution_token=execution_token,
+    )
+
+    error_handler_mock.assert_not_called()
+    db.close.assert_called_once_with()
+
+
+def test_process_job_handles_heartbeat_database_error(monkeypatch):
+    job_id = uuid.uuid4()
+    execution_token = uuid.uuid4()
+    current_time = datetime(2026, 12, 10, 14, 30, tzinfo=UTC)
+    error = SQLAlchemyError("Lease renewal failed")
+
+    db = MagicMock()
+    claim = MagicMock(execution_token=execution_token)
+
+    session_factory_mock = MagicMock(return_value=db)
+    claim_mock = MagicMock(return_value=claim)
+    execution_mock = AsyncMock(side_effect=error)
+    error_handler_mock = MagicMock()
+
+    monkeypatch.setattr(
+        "app.worker.tasks.DBSession",
+        session_factory_mock,
+    )
+
+    monkeypatch.setattr(
+        "app.worker.tasks.claim_job_for_execution",
+        claim_mock,
+    )
+
+    monkeypatch.setattr(
+        "app.worker.tasks._execute_job_with_heartbeat",
+        execution_mock,
+    )
+
+    monkeypatch.setattr(
+        "app.worker.tasks.handle_claimed_job_error",
+        error_handler_mock,
+    )
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.return_value = current_time
+
+    monkeypatch.setattr(
+        "app.worker.tasks.datetime",
+        datetime_mock,
+    )
+
+    process_job(str(job_id))
+
+    session_factory_mock.assert_called_once_with()
+
+    claim_mock.assert_called_once_with(
+        db=db,
+        job_id=job_id,
+        claim_time=current_time,
+        lease_duration=LEASE_DURATION,
+    )
+
+    execution_mock.assert_awaited_once_with(
+        db=db,
+        job_id=job_id,
+        execution_token=execution_token,
+    )
+
+    error_handler_mock.assert_called_once_with(
+        db=db,
+        job_id=job_id,
+        execution_token=execution_token,
+        error=error,
+        failed_at=current_time,
+    )
+
+    db.close.assert_called_once_with()
+
+
+def test_run_expired_job_recovery_batch_is_registered():
+    assert run_expired_job_recovery_batch.name == "run_expired_job_recovery_batch"
+    assert "run_expired_job_recovery_batch" in celery_app.tasks
+
+
+def test_run_expired_job_recovery_batch_passes_correct_arguments(monkeypatch):
+    current_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+
+    recovery_mock = MagicMock(return_value=3)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.recover_expired_jobs_batch",
+        recovery_mock,
+    )
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.return_value = current_time
+
+    monkeypatch.setattr(
+        "app.worker.tasks.datetime",
+        datetime_mock,
+    )
+
+    run_expired_job_recovery_batch()
+
+    datetime_mock.now.assert_called_once_with(UTC)
+    recovery_mock.assert_called_once_with(
+        session_factory=DBSession, recovery_time=current_time, limit=100
+    )
+
+
+@pytest.mark.parametrize(
+    "recovered_count",
+    [
+        pytest.param(0, id="no_jobs_recovered"),
+        pytest.param(3, id="jobs_recovered"),
+    ],
+)
+def test_run_expired_job_recovery_batch_returns_recovered_count(
+    monkeypatch, recovered_count
+):
+    recovery_mock = MagicMock(return_value=recovered_count)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.recover_expired_jobs_batch",
+        recovery_mock,
+    )
+
+    result = run_expired_job_recovery_batch()
+
+    assert result == recovered_count
+    recovery_mock.assert_called_once()
+
+
+def test_run_expired_job_recovery_batch_propagates_error(monkeypatch):
+    error = SQLAlchemyError("Recovery failed")
+    recovery_mock = MagicMock(side_effect=error)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.recover_expired_jobs_batch",
+        recovery_mock,
+    )
+
+    with pytest.raises(SQLAlchemyError) as exc_info:
+        run_expired_job_recovery_batch()
+
+    assert exc_info.value is error
+    recovery_mock.assert_called_once()
+
+
+def test_run_expired_job_recovery_batch_uses_fresh_timestamp(monkeypatch):
+    first_time = datetime(2026, 12, 14, 14, 30, tzinfo=UTC)
+    second_time = first_time + timedelta(minutes=1)
+
+    recovery_mock = MagicMock(return_value=0)
+    datetime_mock = MagicMock()
+    datetime_mock.now.side_effect = [first_time, second_time]
+
+    monkeypatch.setattr(
+        "app.worker.tasks.recover_expired_jobs_batch",
+        recovery_mock,
+    )
+    monkeypatch.setattr(
+        "app.worker.tasks.datetime",
+        datetime_mock,
+    )
+
+    run_expired_job_recovery_batch()
+    run_expired_job_recovery_batch()
+
+    assert datetime_mock.now.call_args_list == [call(UTC), call(UTC)]
+
+    assert recovery_mock.call_args_list == [
+        call(
+            session_factory=DBSession,
+            recovery_time=first_time,
+            limit=100,
+        ),
+        call(
+            session_factory=DBSession,
+            recovery_time=second_time,
+            limit=100,
+        ),
+    ]
+
+
+def test_run_stale_queued_job_redispatch_batch_is_registered():
+    assert (
+        run_stale_queued_job_redispatch_batch.name
+        == "run_stale_queued_job_redispatch_batch"
+    )
+    assert "run_stale_queued_job_redispatch_batch" in celery_app.tasks
+
+
+@pytest.mark.parametrize(
+    "redispatched_count",
+    [
+        pytest.param(0, id="no_jobs_redispatched"),
+        pytest.param(3, id="jobs_redispatched"),
+    ],
+)
+def test_run_stale_queued_job_redispatch_batch_calls_service(
+    monkeypatch, redispatched_count
+):
+    reference_time = datetime(2026, 12, 17, 14, 30, tzinfo=UTC)
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.return_value = reference_time
+    service_mock = MagicMock(return_value=redispatched_count)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.datetime",
+        datetime_mock,
+    )
+    monkeypatch.setattr(
+        "app.worker.tasks.redispatch_stale_queued_jobs_batch", service_mock
+    )
+
+    result = run_stale_queued_job_redispatch_batch()
+
+    datetime_mock.now.assert_called_once_with(UTC)
+
+    service_mock.assert_called_once_with(
+        session_factory=DBSession,
+        current_time=reference_time,
+        stale_threshold=timedelta(minutes=5),
+        limit=100,
+    )
+
+    assert result == redispatched_count
+
+
+def test_run_stale_queued_job_redispatch_batch_propagates_error(monkeypatch):
+    service_error = RuntimeError("Redispatch failed")
+    service_mock = MagicMock(side_effect=service_error)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.redispatch_stale_queued_jobs_batch",
+        service_mock,
+    )
+
+    with pytest.raises(RuntimeError, match="Redispatch failed") as exc_info:
+        run_stale_queued_job_redispatch_batch()
+
+    assert exc_info.value is service_error
+    service_mock.assert_called_once()
+
+
+def test_run_stale_queued_job_redispatch_batch_uses_fresh_timestamp(monkeypatch):
+    first_time = datetime(2026, 12, 17, 14, 30, tzinfo=UTC)
+    second_time = first_time + timedelta(minutes=1)
+
+    datetime_mock = MagicMock()
+    datetime_mock.now.side_effect = [first_time, second_time]
+    service_mock = MagicMock(return_value=0)
+
+    monkeypatch.setattr(
+        "app.worker.tasks.datetime",
+        datetime_mock,
+    )
+    monkeypatch.setattr(
+        "app.worker.tasks.redispatch_stale_queued_jobs_batch",
+        service_mock,
+    )
+
+    run_stale_queued_job_redispatch_batch.run()
+    run_stale_queued_job_redispatch_batch.run()
+
+    assert datetime_mock.now.call_args_list == [call(UTC), call(UTC)]
+    assert service_mock.call_args_list == [
+        call(
+            session_factory=DBSession,
+            current_time=first_time,
+            stale_threshold=timedelta(minutes=5),
+            limit=100,
+        ),
+        call(
+            session_factory=DBSession,
+            current_time=second_time,
+            stale_threshold=timedelta(minutes=5),
+            limit=100,
+        ),
+    ]
