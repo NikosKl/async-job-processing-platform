@@ -1,0 +1,177 @@
+import json
+import logging
+import sys
+from datetime import UTC, datetime
+
+from app.core.logging import JsonFormatter, configure_logging
+
+
+def test_json_formatter_formats_basic_record():
+    reference_time = datetime(2026, 12, 20, 14, 30, tzinfo=UTC)
+
+    record = logging.LogRecord(
+        name="app.test",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Application started",
+        args=(),
+        exc_info=None,
+    )
+    record.created = reference_time.timestamp()
+
+    output = JsonFormatter().format(record)
+    data = json.loads(output)
+
+    assert data == {
+        "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
+        "level": "INFO",
+        "logger": "app.test",
+        "message": "Application started",
+    }
+
+
+def test_json_formatter_preserves_retry_fields():
+    reference_time = datetime(2026, 12, 20, 14, 30, tzinfo=UTC)
+    retry_at = "2026-12-20T14:30:30+00:00"
+
+    logger = logging.getLogger("app.services.repository_analysis_handler")
+
+    record = logger.makeRecord(
+        name=logger.name,
+        level=logging.INFO,
+        fn=__file__,
+        lno=1,
+        msg="repository_retry_scheduled",
+        args=(),
+        exc_info=None,
+        extra={
+            "item_id": "550e8400-e29b-41d4-a716-446655440000",
+            "repository": "fastapi/fastapi",
+            "failed_attempt_number": 1,
+            "next_attempt_number": 2,
+            "error_type": "GitHubRateLimitError",
+            "delay_seconds": 30.0,
+            "expected_retry_at": retry_at,
+        },
+    )
+    record.created = reference_time.timestamp()
+
+    data = json.loads(JsonFormatter().format(record))
+
+    assert data == {
+        "timestamp": reference_time.isoformat(),
+        "level": "INFO",
+        "logger": logger.name,
+        "message": "repository_retry_scheduled",
+        "item_id": "550e8400-e29b-41d4-a716-446655440000",
+        "repository": "fastapi/fastapi",
+        "failed_attempt_number": 1,
+        "next_attempt_number": 2,
+        "error_type": "GitHubRateLimitError",
+        "delay_seconds": 30.0,
+        "expected_retry_at": retry_at,
+    }
+
+    assert type(data["failed_attempt_number"]) is int
+    assert type(data["next_attempt_number"]) is int
+    assert type(data["delay_seconds"]) is float
+
+
+def test_json_formatter_renders_message_arguments():
+    reference_time = datetime(2026, 12, 20, 14, 30, tzinfo=UTC)
+
+    record = logging.LogRecord(
+        name="app.test",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Retrying %s in %.1f seconds",
+        args=("fastapi/fastapi", 30.0),
+        exc_info=None,
+    )
+    record.created = reference_time.timestamp()
+
+    data = json.loads(JsonFormatter().format(record))
+
+    assert data == {
+        "timestamp": reference_time.isoformat(),
+        "level": "INFO",
+        "logger": "app.test",
+        "message": "Retrying fastapi/fastapi in 30.0 seconds",
+    }
+
+
+def test_json_formatter_includes_exception():
+    reference_time = datetime(2026, 12, 20, 14, 30, tzinfo=UTC)
+
+    try:
+        raise RuntimeError("Lease renewal failed")
+    except RuntimeError:
+        record = logging.LogRecord(
+            name="app.test",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg="Worker execution failed",
+            args=(),
+            exc_info=sys.exc_info(),
+        )
+
+    record.created = reference_time.timestamp()
+
+    output = JsonFormatter().format(record)
+    data = json.loads(output)
+
+    assert data["timestamp"] == reference_time.isoformat()
+    assert data["level"] == "ERROR"
+    assert data["logger"] == "app.test"
+    assert data["message"] == "Worker execution failed"
+
+    assert "Traceback (most recent call last):" in data["exception"]
+    assert "test_json_formatter_includes_exception" in data["exception"]
+    assert "RuntimeError: Lease renewal failed" in data["exception"]
+
+    assert len(output.splitlines()) == 1
+
+
+def test_configure_logging_does_not_duplicate_handlers(monkeypatch, capsys):
+    root_logger = logging.getLogger()
+    original_level = root_logger.level
+
+    monkeypatch.setattr(root_logger, "handlers", [])
+
+    try:
+        configure_logging()
+        configure_logging()
+
+        json_handlers = [
+            handler
+            for handler in root_logger.handlers
+            if isinstance(handler.formatter, JsonFormatter)
+        ]
+
+        assert len(json_handlers) == 1
+        assert root_logger.level == logging.INFO
+
+        handler = json_handlers[0]
+        assert isinstance(handler, logging.StreamHandler)
+        assert handler.stream is sys.stdout
+
+        root_logger.info("Configured once")
+
+        captured = capsys.readouterr()
+        lines = captured.out.splitlines()
+
+        assert len(lines) == 1
+
+        data = json.loads(lines[0])
+
+        assert data["message"] == "Configured once"
+        assert data["level"] == "INFO"
+    finally:
+        for handler in root_logger.handlers[:]:
+            root_logger.removeHandler(handler)
+            handler.close()
+
+        root_logger.setLevel(original_level)

@@ -1,6 +1,8 @@
 from celery import Celery
+from celery.signals import setup_logging
 
 from app.core.config import settings
+from app.core.logging import configure_logging
 
 celery_app = Celery(
     "async_job_processing_platform",
@@ -38,3 +40,8 @@ celery_app.conf.update(
         },
     },
 )
+
+
+@setup_logging.connect
+def configure_celery_logging(**kwargs) -> None:
+    configure_logging()
