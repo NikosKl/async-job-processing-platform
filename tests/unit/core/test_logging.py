@@ -290,3 +290,54 @@ def test_json_formatter_preserves_job_transition_fields(event, event_fields):
 
     for field, value in fields.items():
         assert type(data[field]) is type(value)
+
+
+@pytest.mark.parametrize(
+    ("event", "job_status"),
+    [
+        pytest.param("job_lease_expired", "RETRYING", id="recovery-retry"),
+        pytest.param("job_lease_expired", "FAILED", id="recovery-failed"),
+        pytest.param("job_redispatched", "QUEUED", id="redispatched"),
+    ],
+)
+def test_json_formatter_preserves_recovery_status(event, job_status):
+    reference_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    logger = logging.getLogger("app.services.job_recovery_service")
+
+    fields: dict[str, object] = {
+        "job_id": "550e8400-e29b-41d4-a716-446655440000",
+        "job_status": job_status,
+    }
+
+    if event == "job_lease_expired":
+        fields.update(
+            {
+                "execution_token": "550e8400-e29b-41d4-a716-446655440001",
+                "attempt_number": 1,
+                "error_type": "WORKER_LOST",
+            }
+        )
+
+    record = logger.makeRecord(
+        name=logger.name,
+        level=logging.INFO,
+        fn=__file__,
+        lno=1,
+        msg=event,
+        args=(),
+        exc_info=None,
+        extra=fields,
+    )
+    record.created = reference_time.timestamp()
+
+    data = json.loads(JsonFormatter().format(record))
+
+    assert data == {
+        "timestamp": reference_time.isoformat(),
+        "level": "INFO",
+        "logger": logger.name,
+        "message": event,
+        **fields,
+    }
+
+    assert type(data["job_status"]) is str

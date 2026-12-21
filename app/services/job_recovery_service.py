@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -10,6 +11,8 @@ from app.services.job_execution_service import (
     fail_claimed_job,
     schedule_claimed_job_retry,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def recover_expired_job(
@@ -50,9 +53,12 @@ def recover_expired_job(
 
         error_type = "WORKER_LOST"
         error_message = "Worker lease expired"
+        attempt_number = job.attempt_count
 
         if job.attempt_count < job.max_attempts:
-            return schedule_claimed_job_retry(
+            job_status = JobStatus.RETRYING
+
+            recovered = schedule_claimed_job_retry(
                 db=db,
                 job_id=job_id,
                 execution_token=execution_token,
@@ -60,8 +66,23 @@ def recover_expired_job(
                 error_message=error_message,
                 failed_at=recovery_time,
             )
+
+            if recovered:
+                logger.info(
+                    "job_lease_expired",
+                    extra={
+                        "job_id": str(job_id),
+                        "execution_token": str(execution_token),
+                        "attempt_number": attempt_number,
+                        "error_type": error_type,
+                        "job_status": job_status,
+                    },
+                )
+            return recovered
         else:
-            return fail_claimed_job(
+            job_status = JobStatus.FAILED
+
+            failed = fail_claimed_job(
                 db=db,
                 job_id=job_id,
                 execution_token=execution_token,
@@ -71,6 +92,18 @@ def recover_expired_job(
                 failed_at=recovery_time,
             )
 
+            if failed:
+                logger.info(
+                    "job_lease_expired",
+                    extra={
+                        "job_id": str(job_id),
+                        "execution_token": str(execution_token),
+                        "attempt_number": attempt_number,
+                        "error_type": error_type,
+                        "job_status": job_status,
+                    },
+                )
+            return failed
     except Exception:
         db.rollback()
         raise
@@ -200,6 +233,14 @@ def redispatch_stale_queued_job(
 
         db.add(message)
         db.commit()
+
+        logger.info(
+            "job_redispatched",
+            extra={
+                "job_id": str(job_id),
+                "job_status": JobStatus.QUEUED,
+            },
+        )
 
         return True
     except Exception:
