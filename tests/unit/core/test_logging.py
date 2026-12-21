@@ -341,3 +341,56 @@ def test_json_formatter_preserves_recovery_status(event, job_status):
     }
 
     assert type(data["job_status"]) is str
+
+
+@pytest.mark.parametrize(
+    ("event", "level", "error_fields"),
+    [
+        pytest.param(
+            "outbox_message_published",
+            logging.INFO,
+            {},
+            id="published",
+        ),
+        pytest.param(
+            "outbox_message_publish_failed",
+            logging.WARNING,
+            {"error_type": "OperationalError"},
+            id="publication-failed",
+        ),
+    ],
+)
+def test_json_formatter_preserves_outbox_fields(event, level, error_fields):
+    reference_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    logger = logging.getLogger("app.services.outbox_publisher")
+
+    fields = {
+        "job_id": "550e8400-e29b-41d4-a716-446655440000",
+        "outbox_message_id": "550e8400-e29b-41d4-a716-446655440001",
+        **error_fields,
+    }
+
+    record = logger.makeRecord(
+        name=logger.name,
+        level=level,
+        fn=__file__,
+        lno=1,
+        msg=event,
+        args=(),
+        exc_info=None,
+        extra=fields,
+    )
+    record.created = reference_time.timestamp()
+
+    data = json.loads(JsonFormatter().format(record))
+
+    assert data == {
+        "timestamp": reference_time.isoformat(),
+        "level": logging.getLevelName(level),
+        "logger": logger.name,
+        "message": event,
+        **fields,
+    }
+
+    assert type(data["job_id"]) is str
+    assert type(data["outbox_message_id"]) is str

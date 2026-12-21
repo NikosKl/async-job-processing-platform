@@ -30,6 +30,7 @@ class JsonFormatter(logging.Formatter):
             "succeeded_items",
             "failed_items",
             "job_status",
+            "outbox_message_id",
         )
 
         record_fields = vars(record)
