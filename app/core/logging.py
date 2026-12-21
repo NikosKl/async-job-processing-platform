@@ -24,6 +24,11 @@ class JsonFormatter(logging.Formatter):
             "job_id",
             "execution_token",
             "attempt_number",
+            "next_attempt_at",
+            "retryable",
+            "total_items",
+            "succeeded_items",
+            "failed_items",
         )
 
         record_fields = vars(record)

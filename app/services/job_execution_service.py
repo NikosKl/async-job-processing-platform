@@ -1,3 +1,4 @@
+import logging
 import uuid
 from contextlib import aclosing
 from datetime import UTC, datetime
@@ -36,6 +37,8 @@ from app.services.repository_analysis_handler import (
     RepositoryProvider,
     analyze_repositories_with_retries,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def run_fake_repository_analysis(
@@ -223,10 +226,24 @@ def complete_claimed_job(
         attempt.status = JobAttemptStatus.SUCCEEDED
         attempt.finished_at = completed_at
 
+        attempt_number = job.attempt_count
+
         db.flush()
         db.commit()
-        return True
 
+        logger.info(
+            "job_completed",
+            extra={
+                "job_id": str(job_id),
+                "execution_token": str(execution_token),
+                "attempt_number": attempt_number,
+                "total_items": total,
+                "succeeded_items": succeeded,
+                "failed_items": failed,
+            },
+        )
+
+        return True
     except SQLAlchemyError:
         db.rollback()
         raise
@@ -410,7 +427,21 @@ def fail_claimed_job(
         job.lease_expires_at = None
         job.next_attempt_at = None
 
+        attempt_number = job.attempt_count
+
         db.commit()
+
+        logger.info(
+            "job_failed",
+            extra={
+                "job_id": str(job_id),
+                "execution_token": str(execution_token),
+                "attempt_number": attempt_number,
+                "error_type": error_type[:255],
+                "retryable": retryable,
+            },
+        )
+
         return True
     except Exception:
         db.rollback()
@@ -500,8 +531,21 @@ def schedule_claimed_job_retry(
             available_at=next_attempt_at,
         )
 
+        attempt_number = job.attempt_count
+
         db.add(new_outbox_message)
         db.commit()
+
+        logger.info(
+            "job_retry_scheduled",
+            extra={
+                "job_id": str(job_id),
+                "execution_token": str(execution_token),
+                "attempt_number": attempt_number,
+                "error_type": error_type[:255],
+                "next_attempt_at": next_attempt_at.astimezone(UTC).isoformat(),
+            },
+        )
         return True
     except Exception:
         db.rollback()

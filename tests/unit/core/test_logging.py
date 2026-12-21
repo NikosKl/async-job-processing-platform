@@ -3,6 +3,8 @@ import logging
 import sys
 from datetime import UTC, datetime
 
+import pytest
+
 from app.core.logging import JsonFormatter, configure_logging
 
 
@@ -213,3 +215,78 @@ def test_json_formatter_preserves_job_claim_fields():
     }
 
     assert type(data["attempt_number"]) is int
+
+
+@pytest.mark.parametrize(
+    ("event", "event_fields"),
+    [
+        pytest.param(
+            "job_completed",
+            {
+                "total_items": 3,
+                "succeeded_items": 2,
+                "failed_items": 1,
+            },
+            id="completion",
+        ),
+        pytest.param(
+            "job_retry_scheduled",
+            {
+                "error_type": "TimeoutError",
+                "next_attempt_at": "2026-12-21T14:30:30+00:00",
+            },
+            id="retry",
+        ),
+        pytest.param(
+            "job_failed",
+            {
+                "error_type": "RuntimeError",
+                "retryable": False,
+            },
+            id="permanent-failure",
+        ),
+        pytest.param(
+            "job_failed",
+            {
+                "error_type": "TimeoutError",
+                "retryable": True,
+            },
+            id="retryable-failure",
+        ),
+    ],
+)
+def test_json_formatter_preserves_job_transition_fields(event, event_fields):
+    reference_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    logger = logging.getLogger("app.services.job_execution_service")
+
+    fields = {
+        "job_id": "550e8400-e29b-41d4-a716-446655440000",
+        "execution_token": "550e8400-e29b-41d4-a716-446655440001",
+        "attempt_number": 2,
+        **event_fields,
+    }
+
+    record = logger.makeRecord(
+        name=logger.name,
+        level=logging.INFO,
+        fn=__file__,
+        lno=1,
+        msg=event,
+        args=(),
+        exc_info=None,
+        extra=fields,
+    )
+    record.created = reference_time.timestamp()
+
+    data = json.loads(JsonFormatter().format(record))
+
+    assert data == {
+        "timestamp": reference_time.isoformat(),
+        "level": "INFO",
+        "logger": logger.name,
+        "message": event,
+        **fields,
+    }
+
+    for field, value in fields.items():
+        assert type(data[field]) is type(value)
