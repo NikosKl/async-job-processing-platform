@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -1204,3 +1205,150 @@ def test_run_stale_queued_job_redispatch_batch_uses_fresh_timestamp(monkeypatch)
             limit=100,
         ),
     ]
+
+
+def test_process_job_logs_successful_claim(caplog):
+    job_id = str(uuid.uuid4())
+    execution_token = uuid.uuid4()
+
+    caplog.set_level(logging.INFO, logger="app.worker.tasks")
+
+    with (
+        patch("app.worker.tasks.DBSession"),
+        patch("app.worker.tasks.claim_job_for_execution") as claim_mock,
+        patch(
+            "app.worker.tasks._execute_job_with_heartbeat",
+            new_callable=AsyncMock,
+        ) as execute_mock,
+    ):
+        claim_mock.return_value.execution_token = execution_token
+        claim_mock.return_value.attempt_count = 2
+
+        process_job.run(job_id)
+
+        execute_mock.assert_awaited_once()
+
+        claim_records = [
+            record for record in caplog.records if record.getMessage() == "job_claimed"
+        ]
+
+        assert len(claim_records) == 1
+
+        record = claim_records[0]
+        fields = vars(record)
+
+        assert record.levelno == logging.INFO
+        assert fields["job_id"] == job_id
+        assert fields["execution_token"] == str(execution_token)
+        assert fields["attempt_number"] == 2
+
+
+def test_process_job_logs_skipped_claim(caplog):
+    job_id = str(uuid.uuid4())
+
+    caplog.set_level(logging.INFO, logger="app.worker.tasks")
+
+    with (
+        patch("app.worker.tasks.DBSession"),
+        patch("app.worker.tasks.claim_job_for_execution") as claim_mock,
+        patch(
+            "app.worker.tasks._execute_job_with_heartbeat",
+            new_callable=AsyncMock,
+        ) as execute_mock,
+    ):
+        claim_mock.return_value = None
+
+        process_job.run(job_id)
+
+        execute_mock.assert_not_called()
+
+        claim_records = [
+            record
+            for record in caplog.records
+            if record.getMessage() == "job_claim_skipped"
+        ]
+
+        assert len(claim_records) == 1
+
+        record = claim_records[0]
+        fields = vars(record)
+
+        assert record.levelno == logging.INFO
+        assert fields["job_id"] == job_id
+        assert "execution_token" not in fields
+        assert "attempt_number" not in fields
+        assert not any(
+            record.getMessage() == "job_claimed" for record in caplog.records
+        )
+
+
+def test_process_job_does_not_log_claim_events_on_claim_error(caplog):
+    job_id = str(uuid.uuid4())
+
+    caplog.set_level(logging.INFO, logger="app.worker.tasks")
+
+    with (
+        patch("app.worker.tasks.DBSession"),
+        patch("app.worker.tasks.claim_job_for_execution") as claim_mock,
+        patch(
+            "app.worker.tasks._execute_job_with_heartbeat",
+            new_callable=AsyncMock,
+        ) as execute_mock,
+    ):
+        claim_mock.side_effect = RuntimeError("claim error")
+
+        with pytest.raises(RuntimeError):
+            process_job.run(job_id)
+
+        execute_mock.assert_not_called()
+
+        not_claimed_records = [
+            record
+            for record in caplog.records
+            if record.getMessage() == "job_claim_skipped"
+        ]
+
+        assert not_claimed_records == []
+
+        claimed_records = [
+            record for record in caplog.records if record.getMessage() == "job_claimed"
+        ]
+
+        assert claimed_records == []
+
+
+def test_process_job_does_not_log_success_when_token_missing(caplog):
+    job_id = str(uuid.uuid4())
+
+    caplog.set_level(logging.INFO, logger="app.worker.tasks")
+
+    with (
+        patch("app.worker.tasks.DBSession") as session_factory_mock,
+        patch("app.worker.tasks.claim_job_for_execution") as claim_mock,
+        patch(
+            "app.worker.tasks._execute_job_with_heartbeat",
+            new_callable=AsyncMock,
+        ) as execute_mock,
+        patch("app.worker.tasks.handle_claimed_job_error") as handler_mock,
+    ):
+        claim_mock.return_value.execution_token = None
+        claim_mock.return_value.attempt_count = 1
+
+        with pytest.raises(
+            RuntimeError,
+            match="claimed job is missing execution token",
+        ):
+            process_job.run(job_id)
+
+    execute_mock.assert_not_called()
+    handler_mock.assert_not_called()
+    session_factory_mock.return_value.close.assert_called_once_with()
+
+    claim_events = [
+        record
+        for record in caplog.records
+        if record.name == "app.worker.tasks"
+        and record.getMessage() in ("job_claimed", "job_claim_skipped")
+    ]
+
+    assert claim_events == []

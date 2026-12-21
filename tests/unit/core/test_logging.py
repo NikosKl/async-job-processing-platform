@@ -175,3 +175,41 @@ def test_configure_logging_does_not_duplicate_handlers(monkeypatch, capsys):
             handler.close()
 
         root_logger.setLevel(original_level)
+
+
+def test_json_formatter_preserves_job_claim_fields():
+    reference_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    job_id = "550e8400-e29b-41d4-a716-446655440000"
+    execution_token = "550e8400-e29b-41d4-a716-446655440001"
+
+    logger = logging.getLogger("app.worker.tasks")
+
+    record = logger.makeRecord(
+        name=logger.name,
+        level=logging.INFO,
+        fn=__file__,
+        lno=1,
+        msg="job_claimed",
+        args=(),
+        exc_info=None,
+        extra={
+            "job_id": job_id,
+            "execution_token": execution_token,
+            "attempt_number": 2,
+        },
+    )
+    record.created = reference_time.timestamp()
+
+    data = json.loads(JsonFormatter().format(record))
+
+    assert data == {
+        "timestamp": reference_time.isoformat(),
+        "level": "INFO",
+        "logger": "app.worker.tasks",
+        "message": "job_claimed",
+        "job_id": job_id,
+        "execution_token": execution_token,
+        "attempt_number": 2,
+    }
+
+    assert type(data["attempt_number"]) is int

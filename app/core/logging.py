@@ -13,7 +13,7 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
         }
 
-        retry_fields = (
+        extra_fields = (
             "item_id",
             "repository",
             "failed_attempt_number",
@@ -21,11 +21,14 @@ class JsonFormatter(logging.Formatter):
             "error_type",
             "delay_seconds",
             "expected_retry_at",
+            "job_id",
+            "execution_token",
+            "attempt_number",
         )
 
         record_fields = vars(record)
 
-        for field in retry_fields:
+        for field in extra_fields:
             if field in record_fields:
                 log_data[field] = record_fields[field]
 
