@@ -83,3 +83,13 @@ jobs:
 
       - name: Run integration tests
         run: pytest tests/integration
+
+  docker-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build Docker image
+        run: docker build --tag async-job-processing-platform:ci .
