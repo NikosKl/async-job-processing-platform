@@ -1,11 +1,14 @@
+import logging
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.domain.enums import (
     JobAttemptStatus,
@@ -3836,3 +3839,534 @@ def test_redispatch_stale_queued_jobs_batch_returns_zero_when_empty(
         assert db.scalars(select(Job)).all() == []
         assert db.scalars(select(JobAttempt)).all() == []
         assert db.scalars(select(OutboxMessage)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("max_attempts", "expected_status"),
+    [
+        pytest.param(3, JobStatus.RETRYING, id="retry-scheduled"),
+        pytest.param(1, JobStatus.FAILED, id="attempts-exhausted"),
+    ],
+)
+def test_recover_expired_job_logs_committed_recovery(
+    db_session, claimed_job_factory, caplog, max_attempts, expected_status
+):
+    claim_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    recovery_time = claim_time + timedelta(minutes=11)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="recovery-log",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+    attempt_number = claimed_job.attempt_count
+
+    assert execution_token is not None
+
+    claimed_job.max_attempts = max_attempts
+    db_session.commit()
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_recovery_service",
+    )
+    caplog.clear()
+
+    recovered = recover_expired_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=execution_token,
+        recovery_time=recovery_time,
+    )
+
+    assert recovered is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == expected_status
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.attempt_count == attempt_number
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_recovery_service"
+        and record.getMessage() == "job_lease_expired"
+    ]
+
+    assert len(records) == 1
+
+    record = records[0]
+    fields = vars(record)
+
+    assert record.levelno == logging.INFO
+    assert fields["job_id"] == str(job_id)
+    assert fields["execution_token"] == str(execution_token)
+    assert fields["attempt_number"] == attempt_number
+    assert fields["error_type"] == "WORKER_LOST"
+    assert fields["job_status"] == expected_status.value
+
+
+def test_redispatch_stale_queued_job_logs_committed_dispatch(
+    db_session, authenticated_user_factory, caplog
+):
+    current_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    queued_at = current_time - timedelta(minutes=20)
+    published_at = current_time - timedelta(minutes=10)
+
+    user, _ = authenticated_user_factory("user@example.com", "password123")
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=["FastApi/FastApi"],
+        ),
+    )
+
+    job = submit_job(
+        db=db_session,
+        user_id=user.id,
+        request=request,
+        idempotency_key="redispatch-log",
+    )
+
+    job_id = job.id
+    job.queued_at = queued_at
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    message = db_session.scalars(stmt).one()
+
+    original_message_id = message.id
+    message.available_at = queued_at
+    message.published_at = published_at
+    db_session.commit()
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_recovery_service",
+    )
+    caplog.clear()
+
+    redispatched = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time,
+        stale_threshold=timedelta(minutes=5),
+    )
+
+    assert redispatched is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.QUEUED
+    assert job.attempt_count == 0
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == 2
+
+    new_messages = [
+        message for message in messages if message.id != original_message_id
+    ]
+
+    assert len(new_messages) == 1
+    assert new_messages[0].event_type == OutboxEventType.PROCESS_JOB
+    assert new_messages[0].available_at == current_time
+    assert new_messages[0].published_at is None
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_recovery_service"
+        and record.getMessage() == "job_redispatched"
+    ]
+
+    assert len(records) == 1
+
+    record = records[0]
+    fields = vars(record)
+
+    assert record.levelno == logging.INFO
+    assert fields["job_id"] == str(job_id)
+    assert fields["job_status"] == "QUEUED"
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param("healthy-lease", id="healthy-lease"),
+        pytest.param("wrong-token", id="wrong-token"),
+        pytest.param("non-running", id="non-running"),
+        pytest.param("already-recovered", id="already-recovered"),
+    ],
+)
+def test_recover_expired_job_does_not_log_rejected_recovery(
+    db_session, claimed_job_factory, caplog, scenario
+):
+    claim_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    recovery_time = claim_time + timedelta(minutes=11)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="rejected-recovery-log",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+
+    assert execution_token is not None
+
+    supplied_token = execution_token
+
+    if scenario == "healthy-lease":
+        recovery_time = claim_time + timedelta(minutes=5)
+    elif scenario == "wrong-token":
+        supplied_token = uuid.uuid4()
+        assert supplied_token != execution_token
+    elif scenario == "non-running":
+        claimed_job.status = JobStatus.COMPLETED
+        db_session.commit()
+    else:
+        assert (
+            recover_expired_job(
+                db=db_session,
+                job_id=job_id,
+                execution_token=execution_token,
+                recovery_time=recovery_time,
+            )
+            is True
+        )
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+
+    original_state = (
+        job.status,
+        job.execution_token,
+        job.lease_expires_at,
+        job.attempt_count,
+        job.next_attempt_at,
+        job.finished_at,
+    )
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message_ids = db_session.scalars(stmt).all()
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_recovery_service",
+    )
+    caplog.clear()
+
+    recovered = recover_expired_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=supplied_token,
+        recovery_time=recovery_time,
+    )
+
+    assert recovered is False
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_recovery_service"
+        and record.getMessage() == "job_lease_expired"
+    ]
+
+    assert records == []
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert (
+        job.status,
+        job.execution_token,
+        job.lease_expires_at,
+        job.attempt_count,
+        job.next_attempt_at,
+        job.finished_at,
+    ) == original_state
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    message_ids = db_session.scalars(stmt).all()
+
+    assert message_ids == original_message_ids
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param("recent-publication", id="recent-publication"),
+        pytest.param("unpublished-message", id="unpublished-message"),
+        pytest.param("non-queued", id="non-queued"),
+        pytest.param("already-redispatched", id="already-redispatched"),
+    ],
+)
+def test_redispatch_stale_queued_job_does_not_log_rejected_dispatch(
+    db_session, authenticated_user_factory, caplog, scenario
+):
+    current_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    stale_threshold = timedelta(minutes=5)
+    queued_at = current_time - timedelta(minutes=20)
+    published_at = current_time - timedelta(minutes=10)
+
+    user, _ = authenticated_user_factory("user@example.com", "password123")
+
+    request = CreateJobRequest(
+        type="repository_batch_analysis",
+        input=RepositoryBatchAnalysisInput(
+            repositories=["FastApi/FastApi"],
+        ),
+    )
+
+    job = submit_job(
+        db=db_session,
+        user_id=user.id,
+        request=request,
+        idempotency_key="rejected-redispatch-log",
+    )
+
+    job_id = job.id
+    job.queued_at = queued_at
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    message = db_session.scalars(stmt).one()
+
+    message.available_at = queued_at
+    message.published_at = published_at
+
+    if scenario == "recent-publication":
+        message.published_at = current_time - timedelta(minutes=1)
+    elif scenario == "unpublished-message":
+        message.published_at = None
+    elif scenario == "non-queued":
+        job.status = JobStatus.RUNNING
+
+    db_session.commit()
+
+    if scenario == "already-redispatched":
+        assert (
+            redispatch_stale_queued_job(
+                db=db_session,
+                job_id=job_id,
+                current_time=current_time,
+                stale_threshold=stale_threshold,
+            )
+            is True
+        )
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+
+    original_state = (
+        job.status,
+        job.queued_at,
+        job.attempt_count,
+        job.progress_completed,
+        job.execution_token,
+        job.lease_expires_at,
+    )
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message_ids = db_session.scalars(stmt).all()
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_recovery_service",
+    )
+    caplog.clear()
+
+    redispatched = redispatch_stale_queued_job(
+        db=db_session,
+        job_id=job_id,
+        current_time=current_time,
+        stale_threshold=stale_threshold,
+    )
+
+    assert redispatched is False
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_recovery_service"
+        and record.getMessage() == "job_redispatched"
+    ]
+
+    assert records == []
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert (
+        job.status,
+        job.queued_at,
+        job.attempt_count,
+        job.progress_completed,
+        job.execution_token,
+        job.lease_expires_at,
+    ) == original_state
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    message_ids = db_session.scalars(stmt).all()
+
+    assert message_ids == original_message_ids
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param("recover-retry", id="recover-with-retry"),
+        pytest.param("recover-fail", id="recover-exhausted"),
+        pytest.param("redispatch", id="redispatch"),
+    ],
+)
+def test_recovery_does_not_log_success_when_commit_fails(
+    db_session,
+    claimed_job_factory,
+    authenticated_user_factory,
+    caplog,
+    operation,
+):
+    current_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    stale_threshold = timedelta(minutes=5)
+    execution_token = None
+
+    if operation == "redispatch":
+        user, _ = authenticated_user_factory("user@example.com", "password123")
+
+        request = CreateJobRequest(
+            type="repository_batch_analysis",
+            input=RepositoryBatchAnalysisInput(
+                repositories=["FastApi/FastApi"],
+            ),
+        )
+
+        job = submit_job(
+            db=db_session,
+            user_id=user.id,
+            request=request,
+            idempotency_key="redispatch-commit-error",
+        )
+
+        job.queued_at = current_time - timedelta(minutes=20)
+
+        stmt = select(OutboxMessage).where(OutboxMessage.job_id == job.id)
+        message = db_session.scalars(stmt).one()
+
+        message.available_at = job.queued_at
+        message.published_at = current_time - timedelta(minutes=10)
+    else:
+        _, _, job, _ = claimed_job_factory(
+            repositories=["FastApi/FastApi"],
+            claim_time=current_time - timedelta(minutes=11),
+            idempotency_key="recovery-commit-error",
+        )
+
+        execution_token = job.execution_token
+        assert isinstance(execution_token, uuid.UUID)
+
+        if operation == "recover-fail":
+            job.max_attempts = 1
+
+    job_id = job.id
+    assert isinstance(job_id, uuid.UUID)
+    db_session.commit()
+
+    original_state = (
+        job.status,
+        job.execution_token,
+        job.lease_expires_at,
+        job.attempt_count,
+        job.next_attempt_at,
+        job.finished_at,
+    )
+
+    stmt = select(OutboxMessage.id).where(OutboxMessage.job_id == job_id)
+    original_message_ids = set(db_session.scalars(stmt).all())
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_recovery_service",
+    )
+    caplog.clear()
+
+    commit_error = SQLAlchemyError("Commit failed")
+
+    with patch.object(Session, "commit", side_effect=commit_error) as commit_mock:
+        with pytest.raises(SQLAlchemyError) as exc_info:
+            if operation == "redispatch":
+                redispatch_stale_queued_job(
+                    db=db_session,
+                    job_id=job_id,
+                    current_time=current_time,
+                    stale_threshold=stale_threshold,
+                )
+            else:
+                assert execution_token is not None
+
+                recover_expired_job(
+                    db=db_session,
+                    job_id=job_id,
+                    execution_token=execution_token,
+                    recovery_time=current_time,
+                )
+
+    assert exc_info.value is commit_error
+    commit_mock.assert_called_once_with()
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_recovery_service"
+        and record.getMessage()
+        in (
+            "job_lease_expired",
+            "job_redispatched",
+        )
+    ]
+
+    assert records == []
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert (
+        job.status,
+        job.execution_token,
+        job.lease_expires_at,
+        job.attempt_count,
+        job.next_attempt_at,
+        job.finished_at,
+    ) == original_state
+
+    stmt = select(OutboxMessage.id).where(OutboxMessage.job_id == job_id)
+    message_ids = set(db_session.scalars(stmt).all())
+
+    assert message_ids == original_message_ids
+
+    if operation != "redispatch":
+        stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+        attempt = db_session.scalars(stmt).one()
+
+        assert attempt.status == JobAttemptStatus.RUNNING
+        assert attempt.execution_token == execution_token
+        assert attempt.finished_at is None
+        assert attempt.error_type is None

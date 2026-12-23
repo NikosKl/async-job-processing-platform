@@ -1,5 +1,9 @@
+from unittest.mock import MagicMock
+
+from celery.signals import setup_logging
+
 from app.core.config import settings
-from app.worker.celery_app import celery_app
+from app.worker.celery_app import celery_app, configure_celery_logging
 from app.worker.tasks import (
     run_expired_job_recovery_batch,
     run_stale_queued_job_redispatch_batch,
@@ -78,3 +82,17 @@ def test_stale_queued_job_redispatch_beat_schedule():
     assert schedule["schedule"] == 60
     assert schedule["args"] == ()
     assert schedule["options"]["queue"] == "jobs"
+
+
+def test_celery_logging_signal_configures_logging(monkeypatch):
+    configure_mock = MagicMock()
+
+    monkeypatch.setattr(
+        "app.worker.celery_app.configure_logging",
+        configure_mock,
+    )
+
+    responses = setup_logging.send(sender=celery_app)
+
+    configure_mock.assert_called_once_with()
+    assert (configure_celery_logging, None) in responses

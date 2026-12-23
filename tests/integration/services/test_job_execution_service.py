@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -3765,3 +3766,534 @@ def test_handle_claimed_job_error_rejects_naive_timestamp(
 
     assert len(messages) == len(original_messages)
     assert {message.id for message in messages} == original_message_ids
+
+
+def test_complete_claimed_job_logs_committed_completion(
+    db_session, claimed_job_factory, caplog
+):
+    claim_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    item_completed_at = claim_time + timedelta(minutes=1)
+    job_completed_at = claim_time + timedelta(minutes=2)
+
+    _, _, claimed_job, items = claimed_job_factory(
+        repositories=["FastApi/FastApi", "Pallets/Flask"],
+        claim_time=claim_time,
+        idempotency_key="completion-log",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+    attempt_number = claimed_job.attempt_count
+
+    assert execution_token is not None
+
+    successful_item, failed_item = items
+
+    saved = save_item_result_and_update_progress(
+        db=db_session,
+        job_id=job_id,
+        item_id=successful_item.id,
+        execution_token=execution_token,
+        analysis_result=RepositoryAnalysisResult(
+            owner=successful_item.owner,
+            repository=successful_item.repository_name,
+            stars=100,
+            forks=20,
+            open_issues=5,
+        ),
+        completed_at=item_completed_at,
+    )
+
+    assert saved is True
+
+    saved = save_item_failure_and_update_progress(
+        db=db_session,
+        job_id=job_id,
+        item_id=failed_item.id,
+        execution_token=execution_token,
+        failure=RepositoryAnalysisFailure(
+            error_type="RepositoryUnavailableError",
+            error_message="Repository not found or inaccessible",
+            attempt_count=1,
+        ),
+        completed_at=item_completed_at,
+    )
+
+    assert saved is True
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_execution_service",
+    )
+    caplog.clear()
+
+    completed = complete_claimed_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=execution_token,
+        completed_at=job_completed_at,
+    )
+
+    assert completed is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.COMPLETED
+    assert job.finished_at == job_completed_at
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.result_summary == {
+        "total": 2,
+        "succeeded": 1,
+        "failed": 1,
+    }
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_execution_service"
+        and record.getMessage() == "job_completed"
+    ]
+
+    assert len(records) == 1
+
+    record = records[0]
+    fields = vars(record)
+
+    assert record.levelno == logging.INFO
+    assert fields["job_id"] == str(job_id)
+    assert fields["execution_token"] == str(execution_token)
+    assert fields["attempt_number"] == attempt_number
+    assert fields["total_items"] == 2
+    assert fields["succeeded_items"] == 1
+    assert fields["failed_items"] == 1
+
+
+def test_schedule_claimed_job_retry_logs_committed_retry(
+    db_session, claimed_job_factory, caplog
+):
+    claim_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    failed_at = claim_time + timedelta(minutes=1)
+    expected_next_attempt_at = failed_at + timedelta(seconds=30)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="retry-log",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+    attempt_number = claimed_job.attempt_count
+
+    assert execution_token is not None
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_execution_service",
+    )
+    caplog.clear()
+
+    scheduled = schedule_claimed_job_retry(
+        db=db_session,
+        job_id=job_id,
+        execution_token=execution_token,
+        error_type="TimeoutError",
+        error_message="Database connection timed out",
+        failed_at=failed_at,
+    )
+
+    assert scheduled is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RETRYING
+    assert job.next_attempt_at == expected_next_attempt_at
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.finished_at is None
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert attempt.status == JobAttemptStatus.FAILED
+    assert attempt.retryable is True
+    assert attempt.error_type == "TimeoutError"
+    assert attempt.finished_at == failed_at
+
+    stmt = select(OutboxMessage).where(
+        OutboxMessage.job_id == job_id,
+        OutboxMessage.available_at == expected_next_attempt_at,
+    )
+    messages = db_session.scalars(stmt).all()
+
+    assert len(messages) == 1
+    assert messages[0].event_type == OutboxEventType.PROCESS_JOB
+    assert messages[0].published_at is None
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_execution_service"
+        and record.getMessage() == "job_retry_scheduled"
+    ]
+
+    assert len(records) == 1
+
+    record = records[0]
+    fields = vars(record)
+
+    assert record.levelno == logging.INFO
+    assert fields["job_id"] == str(job_id)
+    assert fields["execution_token"] == str(execution_token)
+    assert fields["attempt_number"] == attempt_number
+    assert fields["error_type"] == "TimeoutError"
+    assert fields["next_attempt_at"] == expected_next_attempt_at.isoformat()
+
+
+@pytest.mark.parametrize(
+    "retryable",
+    [
+        pytest.param(False, id="false"),
+        pytest.param(True, id="true"),
+    ],
+)
+def test_fail_claimed_job_logs_committed_failure(
+    db_session, claimed_job_factory, caplog, retryable
+):
+    claim_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    failed_at = claim_time + timedelta(minutes=1)
+
+    _, _, claimed_job, _ = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="failure-log",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+    attempt_number = claimed_job.attempt_count
+
+    assert execution_token is not None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message_ids = db_session.scalars(stmt).all()
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_execution_service",
+    )
+    caplog.clear()
+
+    failed = fail_claimed_job(
+        db=db_session,
+        job_id=job_id,
+        execution_token=execution_token,
+        error_type="RuntimeError",
+        error_message="Job execution failed",
+        retryable=retryable,
+        failed_at=failed_at,
+    )
+
+    assert failed is True
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.FAILED
+    assert job.finished_at == failed_at
+    assert job.execution_token is None
+    assert job.lease_expires_at is None
+    assert job.next_attempt_at is None
+    assert job.last_error_type == "RuntimeError"
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert attempt.status == JobAttemptStatus.FAILED
+    assert attempt.retryable is retryable
+    assert attempt.error_type == "RuntimeError"
+    assert attempt.finished_at == failed_at
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    message_ids = db_session.scalars(stmt).all()
+
+    assert message_ids == original_message_ids
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_execution_service"
+        and record.getMessage() == "job_failed"
+    ]
+
+    assert len(records) == 1
+
+    record = records[0]
+    fields = vars(record)
+
+    assert record.levelno == logging.INFO
+    assert fields["job_id"] == str(job_id)
+    assert fields["execution_token"] == str(execution_token)
+    assert fields["attempt_number"] == attempt_number
+    assert fields["error_type"] == "RuntimeError"
+    assert fields["retryable"] is retryable
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param("complete", id="complete"),
+        pytest.param("retry", id="retry"),
+        pytest.param("fail", id="fail"),
+    ],
+)
+def test_rejected_stale_transition_does_not_log_success(
+    db_session, claimed_job_factory, caplog, operation
+):
+    claim_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    transition_time = claim_time + timedelta(minutes=2)
+
+    _, _, claimed_job, items = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="stale-transition-log",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+    original_lease = claimed_job.lease_expires_at
+    stale_token = uuid.uuid4()
+
+    assert execution_token is not None
+    assert stale_token != execution_token
+
+    saved = save_item_result_and_update_progress(
+        db=db_session,
+        job_id=job_id,
+        item_id=items[0].id,
+        execution_token=execution_token,
+        analysis_result=RepositoryAnalysisResult(
+            owner="fastapi",
+            repository="fastapi",
+            stars=100,
+            forks=20,
+            open_issues=5,
+        ),
+        completed_at=claim_time + timedelta(minutes=1),
+    )
+
+    assert saved is True
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message_ids = db_session.scalars(stmt).all()
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_execution_service",
+    )
+    caplog.clear()
+
+    if operation == "complete":
+        result = complete_claimed_job(
+            db=db_session,
+            job_id=job_id,
+            execution_token=stale_token,
+            completed_at=transition_time,
+        )
+    elif operation == "retry":
+        result = schedule_claimed_job_retry(
+            db=db_session,
+            job_id=job_id,
+            execution_token=stale_token,
+            error_type="TimeoutError",
+            error_message="Database connection timed out",
+            failed_at=transition_time,
+        )
+    else:
+        result = fail_claimed_job(
+            db=db_session,
+            job_id=job_id,
+            execution_token=stale_token,
+            error_type="RuntimeError",
+            error_message="Execution failed",
+            retryable=False,
+            failed_at=transition_time,
+        )
+
+    assert result is False
+
+    transition_records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_execution_service"
+        and record.getMessage()
+        in (
+            "job_completed",
+            "job_retry_scheduled",
+            "job_failed",
+        )
+    ]
+
+    assert transition_records == []
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == execution_token
+    assert job.lease_expires_at == original_lease
+    assert job.attempt_count == 1
+    assert job.progress_completed == job.progress_total == 1
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert attempt.status == JobAttemptStatus.RUNNING
+    assert attempt.execution_token == execution_token
+    assert attempt.finished_at is None
+    assert attempt.error_type is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    message_ids = db_session.scalars(stmt).all()
+
+    assert message_ids == original_message_ids
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param("complete", id="complete"),
+        pytest.param("retry", id="retry"),
+        pytest.param("fail", id="fail"),
+    ],
+)
+def test_job_transition_does_not_log_success_when_commit_fails(
+    db_session, claimed_job_factory, caplog, operation
+):
+    claim_time = datetime(2026, 12, 21, 14, 30, tzinfo=UTC)
+    transition_time = claim_time + timedelta(minutes=2)
+
+    _, _, claimed_job, items = claimed_job_factory(
+        repositories=["FastApi/FastApi"],
+        claim_time=claim_time,
+        idempotency_key="commit-failure-log",
+    )
+
+    job_id = claimed_job.id
+    execution_token = claimed_job.execution_token
+    original_lease = claimed_job.lease_expires_at
+
+    assert execution_token is not None
+
+    saved = save_item_result_and_update_progress(
+        db=db_session,
+        job_id=job_id,
+        item_id=items[0].id,
+        execution_token=execution_token,
+        analysis_result=RepositoryAnalysisResult(
+            owner="fastapi",
+            repository="fastapi",
+            stars=100,
+            forks=20,
+            open_issues=5,
+        ),
+        completed_at=claim_time + timedelta(minutes=1),
+    )
+
+    assert saved is True
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    original_message_ids = db_session.scalars(stmt).all()
+
+    caplog.set_level(
+        logging.INFO,
+        logger="app.services.job_execution_service",
+    )
+    caplog.clear()
+
+    commit_error = SQLAlchemyError("Commit failed")
+
+    with patch.object(Session, "commit", side_effect=commit_error) as commit_mock:
+        with pytest.raises(SQLAlchemyError) as exc_info:
+            if operation == "complete":
+                complete_claimed_job(
+                    db=db_session,
+                    job_id=job_id,
+                    execution_token=execution_token,
+                    completed_at=transition_time,
+                )
+            elif operation == "retry":
+                schedule_claimed_job_retry(
+                    db=db_session,
+                    job_id=job_id,
+                    execution_token=execution_token,
+                    error_type="TimeoutError",
+                    error_message="Database connection timed out",
+                    failed_at=transition_time,
+                )
+            else:
+                fail_claimed_job(
+                    db=db_session,
+                    job_id=job_id,
+                    execution_token=execution_token,
+                    error_type="RuntimeError",
+                    error_message="Execution failed",
+                    retryable=False,
+                    failed_at=transition_time,
+                )
+
+    assert exc_info.value is commit_error
+    commit_mock.assert_called_once_with()
+
+    transition_records = [
+        record
+        for record in caplog.records
+        if record.name == "app.services.job_execution_service"
+        and record.getMessage()
+        in (
+            "job_completed",
+            "job_retry_scheduled",
+            "job_failed",
+        )
+    ]
+
+    assert transition_records == []
+
+    db_session.expire_all()
+    job = db_session.get(Job, job_id)
+
+    assert job is not None
+    assert job.status == JobStatus.RUNNING
+    assert job.execution_token == execution_token
+    assert job.lease_expires_at == original_lease
+    assert job.attempt_count == 1
+    assert job.progress_completed == job.progress_total == 1
+    assert job.finished_at is None
+    assert job.next_attempt_at is None
+    assert job.result_summary is None
+    assert job.last_error_type is None
+    assert job.last_error_message is None
+
+    stmt = select(JobAttempt).where(JobAttempt.job_id == job_id)
+    attempt = db_session.scalars(stmt).one()
+
+    assert attempt.status == JobAttemptStatus.RUNNING
+    assert attempt.execution_token == execution_token
+    assert attempt.finished_at is None
+    assert attempt.error_type is None
+    assert attempt.error_message is None
+    assert attempt.retryable is None
+
+    stmt = select(OutboxMessage).where(OutboxMessage.job_id == job_id)
+    message_ids = db_session.scalars(stmt).all()
+
+    assert message_ids == original_message_ids

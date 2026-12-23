@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -23,6 +24,8 @@ from app.worker.heartbeat import run_job_heartbeat
 
 OUTBOX_BATCH_SIZE = 100
 LEASE_DURATION = timedelta(minutes=10)
+
+logger = logging.getLogger(__name__)
 
 
 @celery_app.task(name="run_outbox_publisher_batch")
@@ -116,12 +119,22 @@ def process_job(job_id: str) -> None:
         )
 
         if claim is None:
+            logger.info("job_claim_skipped", extra={"job_id": str(parsed_job_id)})
             return
 
         execution_token = claim.execution_token
 
         if execution_token is None:
             raise RuntimeError("claimed job is missing execution token")
+
+        logger.info(
+            "job_claimed",
+            extra={
+                "job_id": str(parsed_job_id),
+                "execution_token": str(execution_token),
+                "attempt_number": claim.attempt_count,
+            },
+        )
 
         try:
             asyncio.run(
