@@ -90,7 +90,9 @@ services:
         "--app",
         "app.worker.celery_app:celery_app",
         "beat",
-        "--loglevel=INFO"
+        "--loglevel=INFO",
+        "--schedule",
+        "/var/lib/job-platform/celerybeat-schedule"
       ]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
