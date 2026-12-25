@@ -50,6 +50,16 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       ENVIRONMENT: ${ENVIRONMENT:-development}
+    healthcheck:
+      test: >-
+        python -c "import sys;
+        from urllib.request import urlopen;
+        response = urlopen('http://localhost:8000/health/ready', timeout=2);
+        sys.exit(0 if response.status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   worker:
     build: .
