@@ -14,7 +14,7 @@ jobs:
     env:
       ENVIRONMENT: testing
       DATABASE_URL: postgresql+psycopg://test:test@localhost:5432/test_db
-      JWT_SECRET: test-only-secret-key-for-ci-never-use-in-production
+      JWT_SECRET: test-only-secret-key-for-ci
       CELERY_BROKER_URL: redis://localhost:6379/0
 
     steps:
@@ -60,7 +60,7 @@ jobs:
       ENVIRONMENT: testing
       DATABASE_URL: postgresql+psycopg://test:test@localhost:5432/test_db
       TEST_DATABASE_URL: postgresql+psycopg://test:test@localhost:5432/test_db
-      JWT_SECRET: test-only-secret-key-for-ci-never-use-in-production
+      JWT_SECRET: test-only-secret-key-for-ci
       CELERY_BROKER_URL: redis://localhost:6379/0
 
     steps:
@@ -93,3 +93,58 @@ jobs:
 
       - name: Build Docker image
         run: docker build --tag async-job-processing-platform:ci .
+
+  e2e-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: async_jobs_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d async_jobs_e2e"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:8.10
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      ENVIRONMENT: testing
+      DATABASE_URL: postgresql+psycopg://test:test@localhost:5432/async_jobs_e2e
+      E2E_DATABASE_URL: postgresql+psycopg://test:test@localhost:5432/async_jobs_e2e
+      JWT_SECRET: test-only-secret-key-for-ci
+      CELERY_BROKER_URL: redis://localhost:6379/15
+      E2E_BROKER_URL: redis://localhost:6379/15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Apply database migrations
+        run: alembic upgrade head
+
+      - name: Run E2E tests
+        run: pytest tests/e2e -v
